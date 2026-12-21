@@ -1,0 +1,115 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The goals of the iterators.
+from RattleGenerated.Prelude use ThisTarget
+mod Walking {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.hdrhistogram.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next
+from Rattle.hdrhistogram.specs.Answers use bucket, buckets, used_buckets
+from Rattle.hdrhistogram.specs.Counts use saturated, top
+from Rattle.hdrhistogram.specs.Lemmas.Scales use first_mono, first_rises
+from Rattle.hdrhistogram.specs.Lemmas.States use ends_fit
+from Rattle.hdrhistogram.specs.Scales use Scale, first, last
+from Rattle.hdrhistogram.specs.States use State, state
+from native.Bool use eqb
+from native.List use drop, get_elem?, length
+from std.Bool use cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+place_fits : (c : Scale) (count i : ℕ) → first c count ≤ 2 ^ 64 → i < count → last c i < 2 ^ 64
+place_fits c count i ends inside =
+    let next : i + 1 ≡ suc i = omega only in
+    omega only (ends, first_mono c (suc i) count inside, ap (first c) next, first_rises c i)
+
+-- One step of each list
+all_step : (c : Scale) (total at before : ℕ) (xs : List ℕ) {n : ℕ} → get_elem? xs at ≡ some n
+    → buckets c total at before (drop at xs)
+      ≡ bucket c total at n (saturated (before + n)) ∷ buckets c total (at + 1) (saturated (before + n)) (drop (at + 1) xs)
+all_step c total at before xs {n} found =
+    let next : suc at ≡ at + 1 = omega only in
+    ap (buckets c total at before) (drop_next xs at found)
+    ∙ ap (λ j. bucket c total at n (saturated (before + n)) ∷ buckets c total j (saturated (before + n)) (drop (at + 1) xs)) next
+
+used_step : (c : Scale) (total at before : ℕ) (xs : List ℕ) {n : ℕ} → get_elem? xs at ≡ some n → ¬ (n ≡ 0)
+    → used_buckets c total at before (drop at xs)
+      ≡ bucket c total at n (saturated (before + n)) ∷ used_buckets c total (at + 1) (saturated (before + n)) (drop (at + 1) xs)
+used_step c total at before xs {n} found more =
+    let next : suc at ≡ at + 1 = omega only in
+    let test : eqb n 0 ≡ false = grind only (more) in
+    ap (used_buckets c total at before) (drop_next xs at found) ∙ (rw test refl)
+    ∙ ap (λ j. bucket c total at n (saturated (before + n)) ∷ used_buckets c total j (saturated (before + n)) (drop (at + 1) xs)) next
+
+skip_step : (c : Scale) (total at before : ℕ) (xs : List ℕ) {n : ℕ} → get_elem? xs at ≡ some n → n ≡ 0 → before ≤ top
+    → used_buckets c total at before (drop at xs) ≡ used_buckets c total (at + 1) before (drop (at + 1) xs)
+skip_step c total at before xs {n} found none_here small =
+    let next : suc at ≡ at + 1 = omega only in
+    let test : eqb n 0 ≡ true = grind only (none_here) in
+    let same : saturated (before + n) ≡ before = omega only (none_here, small) in
+    ap (used_buckets c total at before) (drop_next xs at found) ∙ (rw (test, same) refl)
+    ∙ ap (λ j. used_buckets c total j before (drop (at + 1) xs)) next
+
+pub iterators-impl-Iterator-for-Recorded-a-next-last-requires :
+    needs.iterators-impl-Iterator-for-Recorded-a-next-last-requires-goal
+iterators-impl-Iterator-for-Recorded-a-next-last-requires known =
+    let self = known.fields_of-self in
+    place_fits self.layout (length self.counts.now) known.loop-at.at known.invariant_of-self.ends
+      (at_bound self.counts.now known.loop-at.at known.element-self-counts.is)
+
+pub iterators-impl-Iterator-for-Recorded-a-next-returns-then-count-ne0 :
+    needs.iterators-impl-Iterator-for-Recorded-a-next-returns-then-count-ne0-goal
+iterators-impl-Iterator-for-Recorded-a-next-returns-then-count-ne0 known = record { lower =
+    let self = known.fields_of-self in
+    let at = known.loop-at.at in
+    let n = known.element-self-counts.value in
+    let rest = drop (known.loop-at.at + 1) self.counts.now in
+    self.is ∙ sym known.loop-at.invariant.1
+    ∙ used_step self.layout self.total at self.before self.counts.now known.element-self-counts.is known.if-count-ne0.is
+    ∙ (rw (known.end-self, known.last.ensures.value, known.saturating_add-before.ensures.value) refl); }
+
+pub iterators-impl-Iterator-for-Recorded-a-next-loop-at-preserved :
+    needs.iterators-impl-Iterator-for-Recorded-a-next-loop-at-preserved-goal
+iterators-impl-Iterator-for-Recorded-a-next-loop-at-preserved known =
+    let self = known.fields_of-self in
+    let at = known.loop-at.at in
+    rw known.at.is
+      ( omega only (at_bound self.counts.now known.loop-at.at known.element-self-counts.is)
+      , sym (skip_step self.layout self.total at self.before self.counts.now known.element-self-counts.is
+          known.if-count-ne0.is (omega only (known.ranges-fields_of-self.self-before)))
+        ∙ known.loop-at.invariant.1 )
+
+pub iterators-impl-Iterator-for-All-a-next-last-requires : needs.iterators-impl-Iterator-for-All-a-next-last-requires-goal
+iterators-impl-Iterator-for-All-a-next-last-requires known =
+    let self = known.fields_of-self in
+    place_fits self.layout (length self.counts.now) self.at known.invariant_of-self.ends
+      (at_bound self.counts.now self.at known.element-self-counts.is)
+
+pub iterators-impl-Iterator-for-All-a-next-returns : needs.iterators-impl-Iterator-for-All-a-next-returns-goal
+iterators-impl-Iterator-for-All-a-next-returns known = record { lower =
+    let self = known.fields_of-self in
+    self.is
+    ∙ all_step self.layout self.total self.at self.before self.counts.now known.element-self-counts.is
+    ∙ (rw (known.end-self, known.last.ensures.value, known.saturating_add-before.ensures.value) refl); }
+
+pub iterators-impl-Histogram-iter_recorded-invariant_of-result :
+    needs.iterators-impl-Histogram-iter_recorded-invariant_of-result-goal
+iterators-impl-Histogram-iter_recorded-invariant_of-result known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    record {
+      ends = rw (known.invariant_of-self.layout_is, known.deref.ensures.value) (ends_fit h known.invariant_of-self.sound);
+    }
+
+pub iterators-impl-Histogram-iter_all-invariant_of-result :
+    needs.iterators-impl-Histogram-iter_all-invariant_of-result-goal
+iterators-impl-Histogram-iter_all-invariant_of-result known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    record {
+      ends = rw (known.invariant_of-self.layout_is, known.deref.ensures.value) (ends_fit h known.invariant_of-self.sound);
+    }

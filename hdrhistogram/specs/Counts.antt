@@ -1,0 +1,94 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Lists of counts, one for each bucket.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Scales use Scale, first, index, last
+from native.Bool use eqb, leb
+from native.List use get_or, set, take
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub top : ℕ
+top = 2 ^ 64 - 1
+
+-- As much of a number as a u64 can hold.
+abbrev pub saturated : ℕ → ℕ
+saturated n = min n top
+
+abbrev pub sum : List ℕ → ℕ
+sum [] = 0
+sum (n ∷ rest) = n + sum rest
+
+-- `n` more in bucket `i`.
+abbrev pub put : List ℕ → (i n : ℕ) → List ℕ
+put counts i n = cond (eqb n 0) counts (set counts i (saturated (get_or counts i 0 + n)))
+
+-- The bucket in which the `k`th value is, if they are put in order and the first one has the number 1.
+abbrev pub position : ℕ → List ℕ → ℕ
+position _ [] = 0
+position k (n ∷ rest) = cond (leb k n) 0 (suc (position (k - n) rest))
+
+abbrev pub one_more : Option ℕ → Option ℕ
+one_more none = none
+one_more (some i) = some (suc i)
+
+-- The first and the last bucket that isn't empty.
+abbrev pub first_used : List ℕ → Option ℕ
+first_used [] = none
+first_used (n ∷ rest) = cond (eqb n 0) (one_more (first_used rest)) (some 0)
+
+abbrev pub or_first : ℕ → Option ℕ → Option ℕ
+or_first n none = cond (eqb n 0) none (some 0)
+or_first _ (some i) = some (suc i)
+
+abbrev pub last_used : List ℕ → Option ℕ
+last_used [] = none
+last_used (n ∷ rest) = or_first n (last_used rest)
+
+-- The highest value of the last bucket in use, or 0. The lowest value of the first one in use after bucket 0, or the
+-- largest u64.
+abbrev pub highest_of : Scale → Option ℕ → ℕ
+highest_of _ none = 0
+highest_of c (some i) = last c i
+
+abbrev pub lowest_of : Scale → Option ℕ → ℕ
+lowest_of _ none = top
+lowest_of c (some i) = first c i
+
+abbrev pub after_first : List ℕ → Option ℕ
+after_first [] = none
+after_first (_ ∷ rest) = one_more (first_used rest)
+
+abbrev pub greatest_of : Scale → List ℕ → ℕ
+greatest_of c counts = highest_of c (last_used counts)
+
+abbrev pub least_of : Scale → List ℕ → ℕ
+least_of c counts = lowest_of c (after_first counts)
+
+-- The counts of another histogram, from its bucket `j` on, go where the lowest value of their bucket belongs.
+abbrev pub poured : (into from : Scale) → ℕ → (source counts : List ℕ) → List ℕ
+poured _ _ _ [] counts = counts
+poured into from j (n ∷ rest) counts = poured into from (suc j) rest (put counts (index into (first from j)) n)
+
+-- And here they are taken away, unless there are too few.
+abbrev pub drained : (into from : Scale) → ℕ → (source counts : List ℕ) → Option (List ℕ)
+drained _ _ _ [] counts = some counts
+drained into from j (n ∷ rest) counts =
+    let i = index into (first from j) in
+    cond (leb n (get_or counts i 0)) (drained into from (suc j) rest (set counts i (get_or counts i 0 - n))) none
+
+-- Each value of a source has a bucket here, and is a u64.
+abbrev pub Reaches : (into from : Scale) → (source : List ℕ) → ℕ → Type 0
+Reaches into from source count =
+    (j : ℕ) → 0 < get_or source j 0 → (first from j < 2 ^ 64) × (index into (first from j) < count)
+
+-- The counts up to the last one that isn't 0.
+abbrev pub up_to_bucket : Option ℕ → List ℕ → List ℕ
+up_to_bucket none _ = []
+up_to_bucket (some i) counts = take (i + 1) counts
+
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed counts = up_to_bucket (last_used counts) counts

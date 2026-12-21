@@ -1,0 +1,168 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! What is done to a list of counts, one for each bucket.
+
+use crate::layout::Layout;
+use core::simd::Simd;
+use core::simd::num::SimdUint;
+
+ghost { from native.List use drop, take };
+
+/// How many counts are added at a time.
+const LANES: usize = 8;
+
+/// The sum of eight counts, if it is a u64.
+#[inline(always)]
+fn sum_of_eight(counts: &[u64], at: usize) -> u64
+    requires { at + 8 ≤ length counts.now }
+    requires small { specs.sum (take 8 (drop at counts.now)) < 2 ^ 64 }
+    ensures { result ≡ specs.sum (take 8 (drop at counts.now)) }
+{
+    Simd::<u64, LANES>::from_slice(&counts[at..]).reduce_sum()
+}
+
+/// All counts together, or `u64::MAX` if they are more. `exact` says that they aren't, which makes it faster.
+pub(crate) fn sum(counts: &[u64], exact: bool) -> u64
+    requires { exact ≡ true → specs.sum counts.now < 2 ^ 64 }
+    ensures { result ≡ specs.saturated (specs.sum counts.now) }
+{
+    let mut all: u64 = 0;
+    let mut i = 0;
+    if exact {
+        'eights: while counts.len() - i >= LANES {
+            all += sum_of_eight(counts, i);
+            i += LANES;
+        }
+    }
+    'ones: while i < counts.len() {
+        all = all.saturating_add(counts[i]);
+        i += 1;
+    }
+    all
+}
+
+/// The bucket of the `k`th value in order. `exact` says that all counts together are a u64.
+pub(crate) fn position(counts: &[u64], k: u64, exact: bool) -> usize
+    requires { 0 < k × k ≤ specs.sum counts.now }
+    requires small { exact ≡ true → specs.sum counts.now < 2 ^ 64 }
+    ensures is { result ≡ specs.position k counts.now }
+    ensures inside { result < length counts.now }
+{
+    let mut left = k;
+    let mut i = 0;
+    if exact {
+        'eights: while counts.len() - i >= LANES {
+            let eight = sum_of_eight(counts, i);
+            if eight >= left {
+                break;
+            }
+            left -= eight;
+            i += LANES;
+        }
+    }
+    'ones: while counts[i] < left {
+        left -= counts[i];
+        i += 1;
+    }
+    i
+}
+
+pub(crate) fn first_used(counts: &[u64]) -> Option<usize>
+    ensures { result ≡ specs.first_used counts.now }
+{
+    let mut i = 0;
+    while i < counts.len() {
+        if counts[i] != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn last_used(counts: &[u64]) -> Option<usize>
+    ensures { result ≡ specs.last_used counts.now }
+{
+    let mut end = counts.len();
+    while end != 0 {
+        end -= 1;
+        if counts[end] != 0 {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// The counts up to the last one that isn't 0.
+pub(crate) fn trimmed(counts: &[u64]) -> &[u64]
+    ensures { result.now ≡ specs.trimmed counts.now }
+{
+    match last_used(counts) {
+        Some(i) => &counts[..i + 1],
+        None => &counts[..0],
+    }
+}
+
+/// Adds the counts of a source, each where the lowest value of its bucket belongs.
+pub(crate) fn pour(into: Layout, from: Layout, source: &[u64], counts: &mut [u64])
+    requires { specs.Reaches into from source.now (length counts.old) }
+    ensures is { counts.new ≡ specs.poured into from 0 source.now counts.old }
+    ensures long { length counts.new ≡ length counts.old }
+{
+    let mut j = 0;
+    while j < source.len() {
+        let n = source[j];
+        if n != 0 {
+            let i = into.index(from.first(j));
+            counts[i] = counts[i].saturating_add(n);
+        }
+        j += 1;
+    }
+}
+
+/// Takes them away. It gives `false` where there are too few, and then the counts are of no use.
+pub(crate) fn drain(into: Layout, from: Layout, source: &[u64], counts: &mut [u64]) -> bool
+    requires { specs.Reaches into from source.now (length counts.old) }
+    ensures {
+        specs.drained into from 0 source.now counts.old ≡ cond result (Some counts.new) None
+    }
+    ensures long { length counts.new ≡ length counts.old }
+{
+    let mut j = 0;
+    while j < source.len() {
+        let n = source[j];
+        if n != 0 {
+            let i = into.index(from.first(j));
+            if counts[i] < n {
+                return false;
+            }
+            counts[i] -= n;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// The highest value of the last bucket in use, or 0.
+pub(crate) fn greatest(layout: Layout, counts: &[u64]) -> u64
+    requires { specs.first layout (length counts.now) ≤ 2 ^ 64 }
+    ensures { result ≡ specs.greatest_of layout counts.now }
+{
+    match last_used(counts) {
+        Some(i) => layout.last(i),
+        None => 0,
+    }
+}
+
+/// The lowest value of the first bucket in use after bucket 0, or `u64::MAX`.
+pub(crate) fn least(layout: Layout, counts: &[u64]) -> u64
+    requires { 1 ≤ length counts.now }
+    requires small { specs.first layout (length counts.now) ≤ 2 ^ 64 }
+    ensures { result ≡ specs.least_of layout counts.now }
+{
+    match first_used(&counts[1..]) {
+        Some(i) => layout.first(i + 1),
+        None => u64::MAX,
+    }
+}

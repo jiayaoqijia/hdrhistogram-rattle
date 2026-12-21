@@ -1,0 +1,38 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The steps that round, as operations of IEEE 754 at 64 bits, each rounded to the nearest float.
+
+from Prim.Native.Nat use max, min, ℕ
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from RattleIeee.Arithmetic use div, mul, to_whole, toward_positive
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64
+from RattleIntegers.Integer use pos
+from std.Bool use Bool, cond
+
+abbrev pub float : ℕ → Float
+float n = of_int binary64 (pos n)
+
+-- Which value in order is at a quantile: quantile * total, rounded to a float and then up to a whole number, but at
+-- least 1 and at most the total. From quantile 1 on it is the last one. A NaN and a negative quantile give 1.
+abbrev pub rank : (quantile : Float) (total : ℕ) → ℕ
+rank quantile total =
+    cond (le (float 1) quantile) total (
+      min total (max 1 (float_as_unsigned 64 (to_whole toward_positive binary64 (mul binary64 quantile (float total))))))
+
+abbrev pub is_zero : Float → Bool
+is_zero quantile = eq quantile (float 0)
+
+abbrev pub share : (part all : ℕ) → Float
+share part all = div binary64 (float part) (float all)
+
+abbrev pub hundredth : Float → Float
+hundredth percentile = div binary64 percentile (float 100)
+
+abbrev pub times_hundred : Float → Float
+times_hundred quantile = mul binary64 quantile (float 100)
+
+abbrev pub is_above_one : Float → Bool
+is_above_one x = lt (float 1) x

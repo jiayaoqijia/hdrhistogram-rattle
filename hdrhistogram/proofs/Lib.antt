@@ -1,0 +1,18 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Histograms
+pub mod Layouts
+pub mod Rounding
+pub mod Tallies
+pub mod Walking
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.hdrhistogram.crate.proofs.Histograms use *
+pub from Rattle.hdrhistogram.crate.proofs.Layouts use *
+pub from Rattle.hdrhistogram.crate.proofs.Tallies use *
+pub from Rattle.hdrhistogram.crate.proofs.Rounding use *
+pub from Rattle.hdrhistogram.crate.proofs.Walking use *

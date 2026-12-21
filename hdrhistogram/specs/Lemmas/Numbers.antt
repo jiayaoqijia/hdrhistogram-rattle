@@ -1,0 +1,111 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The arithmetic of a scale in 64 bits.
+
+from Prim.Native.Nat use bit_and, bit_or, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.hdrhistogram.specs.Scales use Scale, doublings, first, highest, index, lowest, width
+from Rattle.hdrhistogram.specs.Lemmas.Scales use
+    first_next, first_rises, index_first, is_at, log2_below, log2_is, lowest_is, parts_of, first_of
+from native.Bits use
+    bit_and-le_left, bit_and-le_right, bit_or-add-bit_and, bit_or-lt-two-pow, log2_self-le, lt-log2_self,
+    two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Nat use div-lt_iff_lt-mul, mul-le-mul_left, mul-le-mul_right, pow-add, pow-suc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The highest one of `value | 2 ^ p`
+
+pub or_log2 : (v p : ℕ) → log2 (bit_or v (2 ^ p)) - p ≡ log2 v - p × p ≤ log2 (bit_or v (2 ^ p))
+or_log2 v p =
+    let cases : (log2 v ≤ p) ⊎ (p < log2 v) = omega only in
+    let sum = bit_or-add-bit_and v (2 ^ p) in
+    let left = bit_and-le_left v (2 ^ p) in
+    let right = bit_and-le_right v (2 ^ p) in
+    elim cases [
+      | inl less ↦
+        let high : bit_or v (2 ^ p) < 2 ^ suc p =
+          bit_or-lt-two-pow (suc p) v (2 ^ p)
+            (omega only (lt-log2_self v, two-pow-le-two-pow (suc (log2 v)) (suc p) (omega only (less))))
+            (omega only (pow-suc 2 p, two-pow-pos p)) in
+        let is = log2_is p (bit_or v (2 ^ p)) (omega only (sum, left)) high in
+        (omega only (is, less), omega only (is))
+      | inr more ↦
+        let some : (v ≡ 0) ⊎ (0 < v) = omega only in
+        elim some [
+          | inl none ↦ absurd (omega only (more, ap log2 none))
+          | inr positive ↦
+            let high : bit_or v (2 ^ p) < 2 ^ suc (log2 v) =
+              bit_or-lt-two-pow (suc (log2 v)) v (2 ^ p) (lt-log2_self v)
+                (omega only (two-pow-le-two-pow (suc p) (suc (log2 v)) (omega only (more)), pow-suc 2 p, two-pow-pos p)) in
+            let is = log2_is (log2 v) (bit_or v (2 ^ p)) (omega only (sum, right, log2_self-le v positive)) high in
+            (omega only (is), omega only (is, more))
+        ]
+    ]
+
+pub zeros_left : (v p most count : ℕ) → most + p ≡ 63 → LeadingZeros 64 (bit_or v (2 ^ p)) count
+    → count ≤ most × most - count ≡ log2 v - p
+zeros_left v p most count all is =
+    let (same, above) = or_log2 v p in
+    let more : 0 < bit_or v (2 ^ p) =
+      omega only (bit_or-add-bit_and v (2 ^ p), bit_and-le_left v (2 ^ p), two-pow-pos p) in
+    let whole = is.above_one more in
+    (omega only (whole, all, above), omega only (whole, all, above, same))
+
+-- ---- Bounds
+
+pub few_doublings : (c : Scale) (v : ℕ) → c.unit + c.half ≤ 62 → v < 2 ^ 64 → c.unit + c.half + doublings c v ≤ 63
+few_doublings c v narrow small = omega only (log2_below 63 v small, narrow)
+
+pub shift_fits : (c : Scale) (v : ℕ) → c.unit + c.half ≤ 62 → v < 2 ^ 64 → c.unit + doublings c v < 64
+shift_fits c v narrow small = omega only (few_doublings c v narrow small)
+
+pub width_fits : (c : Scale) (v : ℕ) → c.unit + c.half ≤ 62 → v < 2 ^ 64 → width c v < 2 ^ 64
+width_fits c v narrow small = two-pow-lt-two-pow (c.unit + doublings c v) 64 (shift_fits c v narrow small)
+
+pub half_fits : (h : ℕ) → h ≤ 17 → 2 ^ h ≤ 2 ^ 17
+half_fits h few = two-pow-le-two-pow h 17 few
+
+pub bins_fit : (c : Scale) (v : ℕ) → c.unit + c.half ≤ 62 → c.half ≤ 17 → v < 2 ^ 64
+    → (doublings c v + 2) * 2 ^ c.half ≤ 65 * 2 ^ 17
+bins_fit c v narrow few small =
+    let one : doublings c v + 2 ≤ 65 = omega only (few_doublings c v narrow small) in
+    omega only (mul-le-mul_right {m = doublings c v + 2} {n = 65} (2 ^ c.half) one,
+      mul-le-mul_left {m = 2 ^ c.half} {n = 2 ^ 17} 65 (half_fits c.half few))
+
+pub index_below : (c : Scale) (v : ℕ) → index c v < (doublings c v + 2) * 2 ^ c.half
+index_below c v = omega only ((is_at c v).small)
+
+pub first_at : (c : Scale) (i : ℕ) → lowest c (first c i) ≡ first c i
+first_at c i = lowest_is c (first c i) ∙ ap (first c) (index_first c i)
+
+pub next_first : (c : Scale) (i : ℕ) → first c (i + 1) ≡ first c i + width c (first c i)
+next_first c i =
+    let plus : i + 1 ≡ suc i = omega only in
+    let next = first_next c (first c i) in
+    ap (first c) plus ∙ ap (λ j. first c (suc j)) (sym (index_first c i)) ∙ next
+      ∙ ap (λ n. n + width c (first c i)) (first_at c i)
+
+-- The bucket of a u64 ends within 64 bits.
+pub end_fits : (c : Scale) (v : ℕ) → c.unit + c.half ≤ 62 → v < 2 ^ 64 → lowest c v + width c v ≤ 2 ^ 64
+end_fits c v narrow small =
+    let t = c.unit + doublings c v in
+    let fits = shift_fits c v narrow small in
+    let split : 2 ^ (64 - (c.unit + doublings c v)) * width c v ≡ 2 ^ 64 =
+      sym (pow-add 2 (64 - (c.unit + doublings c v)) (c.unit + doublings c v))
+        ∙ ap (λ n. 2 ^ n) (let whole : 64 - (c.unit + doublings c v) + (c.unit + doublings c v) ≡ 64 = omega only (fits) in whole) in
+    let count : v / width c v < 2 ^ (64 - (c.unit + doublings c v)) =
+      (div-lt_iff_lt-mul {k = width c v} {x = v} {y = 2 ^ (64 - (c.unit + doublings c v))}
+        (two-pow-pos (c.unit + doublings c v))).1 (omega only (split, small)) in
+    omega only (mul-le-mul_right {m = suc (v / width c v)} {n = 2 ^ (64 - (c.unit + doublings c v))} (width c v) count, split)
+
+-- A product that fits has a shift that does.
+pub shift_of : (a t : ℕ) → 0 < a → a * 2 ^ t < 2 ^ 64 → t < 64
+shift_of a t some small =
+    let cases : (t < 64) ⊎ (64 ≤ t) = omega only in
+    elim cases [
+      | inl less ↦ less
+      | inr more ↦
+        absurd (omega only (two-pow-le-two-pow 64 t more, mul-le-mul_right {m = 1} {n = a} (2 ^ t) some, small))
+    ]

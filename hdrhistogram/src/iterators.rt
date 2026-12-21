@@ -1,0 +1,285 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Iterators over a histogram's buckets.
+
+use crate::counts;
+use crate::floats;
+use crate::layout::Layout;
+use crate::Histogram;
+use std::marker::Model;
+
+ghost { from native.List use drop };
+
+/// What an iterator says of one bucket or step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IterationValue {
+    value: u64,
+    count: u64,
+    since_last: u64,
+    count_to_here: u64,
+    total: u64,
+}
+
+impl IterationValue {
+    /// The highest value of the bucket or step.
+    #[inline]
+    pub fn value_iterated_to(&self) -> u64
+        ensures { result ≡ self.now.value }
+    {
+        self.value
+    }
+
+    /// The count of the bucket that this value is in.
+    #[inline]
+    pub fn count_at_value(&self) -> u64
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    /// How many values there are in the buckets after the last item's.
+    #[inline]
+    pub fn count_since_last_iteration(&self) -> u64
+        ensures { result ≡ self.now.since_last }
+    {
+        self.since_last
+    }
+
+    /// The share of values up to here. It is a NaN if the histogram is empty.
+    #[inline]
+    pub fn quantile(&self) -> f64
+        ensures { specs.f64.forget_nan_bits result ≡ specs.share self.now.count_to_here self.now.total }
+    {
+        floats::share(self.count_to_here, self.total)
+    }
+
+    #[inline]
+    pub fn percentile(&self) -> f64
+        ensures {
+            specs.f64.forget_nan_bits result ≡ specs.times_hundred (specs.share self.now.count_to_here self.now.total)
+        }
+    {
+        floats::times_hundred(self.quantile())
+    }
+}
+
+/// From `Histogram::iter_recorded`. A contract sees the list of the buckets that are left.
+pub struct Recorded<'a> {
+    layout: Layout,
+    counts: &'a [u64],
+    total: u64,
+    at: usize,
+    before: u64,
+
+    ghost ends: { specs.first layout (length counts.now) ≤ 2 ^ 64 },
+}
+
+impl<'a> Model for Recorded<'a> {
+    ghost Value = { List types.iterators-IterationValue };
+    ghost Recorded = {
+        λ layout counts total at before. specs.used_buckets layout total at before (drop at counts.now)
+    };
+}
+
+impl<'a> Drop for Recorded<'a> {
+    fn drop(&mut self);
+}
+
+impl<'a> Iterator for Recorded<'a> {
+    type Item = IterationValue;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    fn next(&mut self) -> Option<IterationValue> {
+        let mut at = self.at;
+        while at < self.counts.len() {
+            let count = self.counts[at];
+            if count != 0 {
+                self.at = at + 1;
+                self.before = self.before.saturating_add(count);
+                return Some(IterationValue {
+                    value: self.layout.last(at),
+                    count,
+                    since_last: count,
+                    count_to_here: self.before,
+                    total: self.total,
+                });
+            }
+            at += 1;
+        }
+        self.at = at;
+        None
+    }
+}
+
+/// From `Histogram::iter_all`. A contract sees the list of the buckets that are left.
+pub struct All<'a> {
+    layout: Layout,
+    counts: &'a [u64],
+    total: u64,
+    at: usize,
+    before: u64,
+
+    ghost ends: { specs.first layout (length counts.now) ≤ 2 ^ 64 },
+}
+
+impl<'a> Model for All<'a> {
+    ghost Value = { List types.iterators-IterationValue };
+    ghost All = { λ layout counts total at before. specs.buckets layout total at before (drop at counts.now) };
+}
+
+impl<'a> Drop for All<'a> {
+    fn drop(&mut self);
+}
+
+impl<'a> Iterator for All<'a> {
+    type Item = IterationValue;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    fn next(&mut self) -> Option<IterationValue> {
+        let at = self.at;
+        if at >= self.counts.len() {
+            return None;
+        }
+        let count = self.counts[at];
+        self.at += 1;
+        self.before = self.before.saturating_add(count);
+        Some(IterationValue {
+            value: self.layout.last(at),
+            count,
+            since_last: count,
+            count_to_here: self.before,
+            total: self.total,
+        })
+    }
+}
+
+/// Where an iterator that goes in steps is.
+#[derive(Drop)]
+struct Steps<'a> {
+    layout: Layout,
+    counts: &'a [u64],
+    total: u64,
+    /// The bucket of the greatest value.
+    end: usize,
+    /// The first bucket that no item has counted yet.
+    from: usize,
+    before: u64,
+
+    ghost some: { 1 ≤ length counts.now },
+}
+
+impl<'a> Steps<'a> {
+    /// The buckets up to that of `level`, and whether they reach the greatest value.
+    fn take(&mut self, level: u64) -> (IterationValue, bool) {
+        let bucket = self.layout.index(level).min(self.counts.len() - 1);
+        let since_last =
+            if bucket >= self.from { counts::sum(&self.counts[self.from..bucket + 1], false) } else { 0 };
+        self.from = bucket + 1;
+        self.before = self.before.saturating_add(since_last);
+        let item = IterationValue {
+            value: level,
+            count: self.counts[bucket],
+            since_last,
+            count_to_here: self.before,
+            total: self.total,
+        };
+        (item, bucket >= self.end)
+    }
+}
+
+/// From `Histogram::iter_linear`.
+#[derive(Drop)]
+pub struct Linear<'a> {
+    steps: Steps<'a>,
+    step: u64,
+    level: Option<u64>,
+}
+
+impl<'a> Iterator for Linear<'a> {
+    type Item = IterationValue;
+
+    fn next(&mut self) -> Option<IterationValue> {
+        let level = self.level?;
+        let (item, reached) = self.steps.take(level);
+        let next = level.saturating_add(self.step);
+        self.level = if reached && (level == u64::MAX || self.steps.layout.index(next) >= self.steps.from) {
+            None
+        } else {
+            Some(next)
+        };
+        Some(item)
+    }
+}
+
+/// From `Histogram::iter_log`.
+#[derive(Drop)]
+pub struct Log<'a> {
+    steps: Steps<'a>,
+    base: f64,
+    /// One more than the next highest value, before it is rounded.
+    next: f64,
+    level: Option<u64>,
+}
+
+impl<'a> Iterator for Log<'a> {
+    type Item = IterationValue;
+
+    fn next(&mut self) -> Option<IterationValue> {
+        let level = self.level?;
+        let (item, reached) = self.steps.take(level);
+        self.next = floats::next_level(self.next, self.base);
+        self.level = if reached { None } else { Some(floats::whole(self.next).saturating_sub(1)) };
+        Some(item)
+    }
+}
+
+impl Histogram {
+    /// The buckets in use, from the lowest one up.
+    pub fn iter_recorded(&self) -> Recorded<'_>
+        ensures { result ≡ specs.used_buckets (specs.scale self.now) (specs.total self.now) 0 0 self.now.counts }
+    {
+        Recorded { layout: self.layout, counts: &self.counts, total: self.total, at: 0, before: 0 }
+    }
+
+    /// All buckets, from the lowest one up.
+    pub fn iter_all(&self) -> All<'_>
+        ensures { result ≡ specs.buckets (specs.scale self.now) (specs.total self.now) 0 0 self.now.counts }
+    {
+        All { layout: self.layout, counts: &self.counts, total: self.total, at: 0, before: 0 }
+    }
+
+    /// The values in steps of `step`: up to `step - 1`, then up to `2 * step - 1` and so on, until the greatest value
+    /// was counted. It panics if `step` is 0.
+    pub fn iter_linear(&self, step: u64) -> Linear<'_>
+        panics_only_if { step ≡ 0 }
+    {
+        assert!(step > 0, "value_units_per_bucket must be > 0");
+        Linear { steps: self.steps(), step, level: Some(step - 1) }
+    }
+
+    /// The values in steps that grow: up to `start - 1`, then up to `start * exp - 1` and so on, until the greatest
+    /// value was counted. It panics if `start` is 0 or `exp` isn't above 1.
+    pub fn iter_log(&self, start: u64, exp: f64) -> Log<'_>
+        panics_only_if { (start ≡ 0) ⊎ (specs.is_above_one exp ≡ false) }
+    {
+        assert!(start > 0, "value_units_per_bucket must be > 0");
+        assert!(floats::is_above_one(exp), "log_base must be > 1.0");
+        Log { steps: self.steps(), base: exp, next: floats::from_whole(start), level: Some(start - 1) }
+    }
+
+    fn steps(&self) -> Steps<'_> {
+        Steps {
+            layout: self.layout,
+            counts: &self.counts,
+            total: self.total,
+            end: self.layout.index(self.greatest),
+            from: 0,
+            before: 0,
+        }
+    }
+}

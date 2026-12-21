@@ -1,0 +1,615 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! A histogram of high dynamic range: it counts values of any size, each to a fixed number of significant digits.
+//!
+//! It does what `Histogram<u64>` of the Rust crate `hdrhistogram` does. A contract sees the settings, the counts of the
+//! buckets, and the least and greatest value.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod counts;
+mod errors;
+mod floats;
+pub mod iterators;
+mod layout;
+
+use layout::Layout;
+use std::marker::Model;
+
+pub use errors::{AdditionError, CreationError, RecordError, SubtractionError};
+
+/// Counts of values, in buckets that are wider the larger the values are.
+pub struct Histogram {
+    auto_resize: bool,
+    low: u64,
+    high: u64,
+    digits: u8,
+    layout: Layout,
+    counts: Vec<u64>,
+    total: u64,
+    least: u64,
+    greatest: u64,
+
+    ghost layout_is: { layout ≡ specs.scale_for low digits },
+    ghost total_is: { total ≡ specs.saturated (specs.sum counts) },
+    ghost sound: { specs.Sound (specs.state auto_resize low high digits counts least greatest) },
+}
+
+impl Model for Histogram {
+    ghost Value = { specs.State };
+    ghost Histogram = {
+        λ auto_resize low high digits layout counts total least greatest.
+            specs.state auto_resize low high digits counts least greatest
+    };
+}
+
+impl Drop for Histogram {
+    fn drop(&mut self);
+}
+
+/// The copy has the same settings and counts.
+impl Clone for Histogram {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { specs.clone.always };
+
+    fn clone(&self) -> Histogram {
+        Histogram {
+            auto_resize: self.auto_resize,
+            low: self.low,
+            high: self.high,
+            digits: self.digits,
+            layout: self.layout,
+            counts: self.counts.clone(),
+            total: self.total,
+            least: self.least,
+            greatest: self.greatest,
+        }
+    }
+}
+
+/// They are equal if they have the same `sigfig`, `low`, `min_nz` and `max`, and the same count in each bucket. Empty
+/// buckets at the end don't matter.
+impl PartialEq for Histogram {
+    ghost eq = { specs.same };
+
+    fn eq(&self, other: &Self) -> bool {
+        self.digits == other.digits
+            && self.low == other.low
+            && self.least == other.least
+            && self.greatest == other.greatest
+            && counts::trimmed(&self.counts) == counts::trimmed(&other.counts)
+    }
+}
+
+impl Eq for Histogram {}
+
+// ---- Making one
+
+impl Histogram {
+    /// It can grow, tells 1 from 0, and starts with few buckets. See `new_with_bounds`.
+    pub fn new(sigfig: u8) -> Result<Histogram, CreationError>
+        ensures {
+            result ≡ cond (leb sigfig 5) (Ok (specs.with_auto true (specs.empty 1 2 sigfig))) (Err types.SigFigExceedsMax)
+        }
+    {
+        let mut made = Histogram::new_with_bounds(1, 2, sigfig)?;
+        made.auto_resize = true;
+        Ok(made)
+    }
+
+    /// The same as `new_with_bounds(1, high, sigfig)`.
+    pub fn new_with_max(high: u64, sigfig: u8) -> Result<Histogram, CreationError>
+        ensures { result ≡ specs.creation 1 high sigfig }
+    {
+        Histogram::new_with_bounds(1, high, sigfig)
+    }
+
+    /// `low` is the smallest value that is to be told from 0. It is rounded down to a power of 2. `high` is a value
+    /// that there has to be a bucket for, and is at least `2 * low`. `sigfig` is how many significant digits are kept,
+    /// from 0 to 5.
+    pub fn new_with_bounds(low: u64, high: u64, sigfig: u8) -> Result<Histogram, CreationError>
+        ensures { result ≡ specs.creation low high sigfig }
+    {
+        if low < 1 {
+            return Err(CreationError::LowIsZero);
+        }
+        if low > u64::MAX / 2 {
+            return Err(CreationError::LowExceedsMax);
+        }
+        if high < 2 * low {
+            return Err(CreationError::HighLessThanTwiceLow);
+        }
+        if sigfig > 5 {
+            return Err(CreationError::SigFigExceedsMax);
+        }
+        let Some(layout) = Layout::new(low, sigfig) else {
+            return Err(CreationError::CannotRepresentSigFigBeyondLow);
+        };
+        Ok(Histogram {
+            auto_resize: false,
+            low,
+            high,
+            digits: sigfig,
+            layout,
+            counts: vec![0; layout.bins(high)],
+            total: 0,
+            least: u64::MAX,
+            greatest: 0,
+        })
+    }
+
+    /// An empty one with the settings of another.
+    pub fn new_from(source: &Histogram) -> Histogram
+        ensures { result ≡ specs.reset source.now }
+    {
+        Histogram {
+            auto_resize: source.auto_resize,
+            low: source.low,
+            high: source.high,
+            digits: source.digits,
+            layout: source.layout,
+            counts: vec![0; source.counts.len()],
+            total: 0,
+            least: u64::MAX,
+            greatest: 0,
+        }
+    }
+
+    /// Whether it grows for a value that there is no bucket for.
+    pub fn auto(&mut self, enabled: bool)
+        ensures { self.new ≡ specs.with_auto enabled self.old }
+    {
+        self.auto_resize = enabled;
+    }
+
+    // ---- Settings
+
+    /// How many buckets there are.
+    #[inline]
+    pub fn distinct_values(&self) -> usize
+        ensures { result ≡ length self.now.counts }
+    {
+        self.counts.len()
+    }
+
+    /// The lowest value that is told from 0, as it was given.
+    #[inline]
+    pub fn low(&self) -> u64
+        ensures { result ≡ self.now.low }
+    {
+        self.low
+    }
+
+    /// The highest value as it was given, or up to which it has grown. Some values above may have a bucket too.
+    #[inline]
+    pub fn high(&self) -> u64
+        ensures { result ≡ self.now.high }
+    {
+        self.high
+    }
+
+    #[inline]
+    pub fn sigfig(&self) -> u8
+        ensures { result ≡ self.now.digits }
+    {
+        self.digits
+    }
+
+    #[inline]
+    pub fn is_auto_resize(&self) -> bool
+        ensures { result ≡ self.now.auto }
+    {
+        self.auto_resize
+    }
+
+    /// How many widths of buckets there are.
+    pub fn buckets(&self) -> u8
+        ensures { result ≡ specs.doublings (specs.scale self.now) self.now.high + 1 }
+    {
+        self.layout.doublings_of(self.high) + 1
+    }
+
+    // ---- Recording
+
+    /// One more of `value`.
+    #[inline]
+    pub fn record(&mut self, value: u64) -> Result<(), RecordError>
+        ensures new { self.new ≡ specs.after_record self.old value 1 }
+        ensures result { result ≡ specs.record_result self.old value }
+    {
+        self.record_n(value, 1)
+    }
+
+    /// `count` more of `value`. A count that is full stays at `u64::MAX`. If there is no bucket for the value, then the
+    /// histogram grows if it may, and else there is an error.
+    #[inline]
+    pub fn record_n(&mut self, value: u64, count: u64) -> Result<(), RecordError>
+        ensures new { self.new ≡ specs.after_record self.old value count }
+        ensures result { result ≡ specs.record_result self.old value }
+    {
+        let i = self.layout.index(value);
+        if i >= self.counts.len() {
+            if !self.auto_resize {
+                return Err(RecordError::ValueOutOfRangeResizeDisabled);
+            }
+            self.grow_for(value);
+        }
+        self.record_at(i, value, count);
+        Ok(())
+    }
+
+    /// One more of `value`, or of `high()` if there is no bucket for `value`. It never grows.
+    #[inline]
+    pub fn saturating_record(&mut self, value: u64)
+        ensures { self.new ≡ specs.recorded self.old (specs.clamped self.old value) 1 }
+    {
+        self.saturating_record_n(value, 1)
+    }
+
+    #[inline]
+    pub fn saturating_record_n(&mut self, value: u64, count: u64)
+        ensures { self.new ≡ specs.recorded self.old (specs.clamped self.old value) count }
+    {
+        let i = self.layout.index(value);
+        if i < self.counts.len() {
+            self.record_at(i, value, count);
+        } else {
+            self.record_at(self.layout.index(self.high), self.high, count);
+        }
+    }
+
+    #[inline(always)]
+    fn record_at(&mut self, i: usize, value: u64, count: u64)
+        requires { i ≡ specs.index (specs.scale self.old) value × i < length self.old.counts }
+        ensures { self.new ≡ specs.recorded self.old value count }
+    {
+        if count == 0 {
+            return;
+        }
+        self.counts[i] = self.counts[i].saturating_add(count);
+        self.total = self.total.saturating_add(count);
+        if value >= self.greatest {
+            self.greatest = self.layout.highest(value);
+        }
+        if value <= self.least && i != 0 {
+            self.least = self.layout.lowest(value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_for(&mut self, value: u64)
+        requires { length self.old.counts ≤ specs.index (specs.scale self.old) value }
+        ensures { self.new ≡ specs.with_room self.old value }
+    {
+        let bins = self.layout.bins(value);
+        self.counts.resize(bins, 0);
+        self.high = self.layout.last(bins - 1);
+    }
+
+    /// `record(value)`, and then also `value - interval`, `value - 2 * interval` and so on, down to `interval`. These
+    /// stand for the values that a measuring program missed while it waited for a slow answer.
+    pub fn record_correct(&mut self, value: u64, interval: u64) -> Result<(), RecordError>
+        ensures new { self.new ≡ specs.after_correct self.old value 1 interval }
+        ensures result { result ≡ specs.record_result self.old value }
+    {
+        self.record_n_correct(value, 1, interval)
+    }
+
+    pub fn record_n_correct(&mut self, value: u64, count: u64, interval: u64) -> Result<(), RecordError>
+        ensures new { self.new ≡ specs.after_correct self.old value count interval }
+        ensures result { result ≡ specs.record_result self.old value }
+    {
+        self.record_n(value, count)?;
+        if interval == 0 {
+            return Ok(());
+        }
+        let steps = value / interval;
+        let mut j = 1;
+        while j < steps {
+            let earlier = value - interval * j;
+            self.record_at(self.layout.index(earlier), earlier, count);
+            j += 1;
+        }
+        Ok(())
+    }
+
+    // ---- Two histograms
+
+    /// Adds the counts of another one. Its settings may differ. Then the lowest value of each of its buckets says where
+    /// the count goes. Afterwards `min` and `max` are those of all counts.
+    pub fn add(&mut self, other: &Histogram) -> Result<(), AdditionError>
+        ensures new { self.new ≡ cond (specs.accepts_all self.old other.now) (specs.added self.old other.now) self.old }
+        ensures result {
+            result ≡ cond (specs.accepts_all self.old other.now) (Ok tt) (Err types.OtherAddendValueExceedsRange)
+        }
+    {
+        if other.total == 0 {
+            return Ok(());
+        }
+        let peak = other.layout.lowest(other.greatest);
+        if self.layout.index(peak) >= self.counts.len() {
+            if !self.auto_resize {
+                return Err(AdditionError::OtherAddendValueExceedsRange);
+            }
+            self.counts.resize(self.layout.bins(other.greatest), 0);
+            self.high = other.greatest;
+        }
+        counts::pour(self.layout, other.layout, &other.counts, &mut self.counts);
+        self.total = counts::sum(&self.counts, false);
+        self.greatest = counts::greatest(self.layout, &self.counts);
+        self.least = counts::least(self.layout, &self.counts);
+        Ok(())
+    }
+
+    /// Takes away the counts of another one, each from the bucket that `add` would have put it in. If there are too few
+    /// somewhere, then nothing changes. Afterwards `min` and `max` are those of what is left.
+    pub fn subtract(&mut self, other: &Histogram) -> Result<(), SubtractionError>
+        ensures new { self.new ≡ specs.subtracted self.old other.now }
+        ensures result { result ≡ specs.subtract_result self.old other.now }
+    {
+        if other.total == 0 {
+            return Ok(());
+        }
+        let peak = other.layout.lowest(other.greatest);
+        if self.layout.index(peak) >= self.counts.len() {
+            return Err(SubtractionError::SubtrahendValueExceedsMinuendRange);
+        }
+        let mut left = self.counts.clone();
+        if !counts::drain(self.layout, other.layout, &other.counts, &mut left) {
+            return Err(SubtractionError::SubtrahendCountExceedsMinuendCount);
+        }
+        self.total = counts::sum(&left, false);
+        self.greatest = counts::greatest(self.layout, &left);
+        self.least = counts::least(self.layout, &left);
+        self.counts = left;
+        Ok(())
+    }
+
+    /// The settings stay, and the rest becomes that of `source`, as by `reset` and `add`.
+    pub fn set_to(&mut self, source: &Histogram) -> Result<(), AdditionError>
+        ensures new {
+            let clean = specs.reset self.old in
+            self.new ≡ cond (specs.accepts_all clean source.now) (specs.added clean source.now) clean
+        }
+        ensures result {
+            result ≡ cond (specs.accepts_all (specs.reset self.old) source.now) (Ok tt)
+              (Err types.OtherAddendValueExceedsRange)
+        }
+    {
+        self.reset();
+        self.add(source)
+    }
+
+    // ---- Emptying
+
+    /// Makes all counts 0. `max` and `min_nz` still go back to the last `reset`.
+    pub fn clear(&mut self)
+        ensures { self.new ≡ specs.cleared self.old }
+    {
+        self.counts.fill(0);
+        self.total = 0;
+    }
+
+    /// Makes it as new, but for its size.
+    pub fn reset(&mut self)
+        ensures { self.new ≡ specs.reset self.old }
+    {
+        self.clear();
+        self.least = u64::MAX;
+        self.greatest = 0;
+    }
+
+    // ---- What it tells
+
+    /// How many values were recorded, or `u64::MAX` if they are more.
+    #[inline]
+    pub fn len(&self) -> u64
+        ensures { result ≡ specs.total self.now }
+    {
+        self.total
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (specs.total self.now) 0 }
+    {
+        self.total == 0
+    }
+
+    /// The lowest value of the first bucket in use, or 0 if none is.
+    pub fn min(&self) -> u64
+        ensures { result ≡ specs.smallest self.now }
+    {
+        if self.total == 0 || self.counts[0] != 0 { 0 } else { self.least }
+    }
+
+    /// The same without bucket 0, and `u64::MAX` if no other is in use.
+    #[inline]
+    pub fn min_nz(&self) -> u64
+        ensures { result ≡ self.now.least }
+    {
+        self.least
+    }
+
+    /// The highest value of the last bucket in use, or 0 if none is.
+    #[inline]
+    pub fn max(&self) -> u64
+        ensures { result ≡ self.now.greatest }
+    {
+        self.greatest
+    }
+
+    /// The value that a share `quantile` of all values don't exceed, up to equivalence. It is the highest value of its
+    /// bucket, or for a quantile of 0 the lowest one. It is 0 if there are no values.
+    pub fn value_at_quantile(&self, quantile: f64) -> u64
+        ensures { result ≡ specs.value_at_quantile self.now quantile }
+    {
+        if self.total == 0 {
+            return 0;
+        }
+        let rank = floats::rank(quantile, self.total);
+        let i = counts::position(&self.counts, rank, self.total != u64::MAX);
+        if floats::is_zero(quantile) { self.layout.first(i) } else { self.layout.last(i) }
+    }
+
+    /// `value_at_quantile(percentile / 100.0)`.
+    pub fn value_at_percentile(&self, percentile: f64) -> u64
+        ensures { result ≡ specs.value_at_quantile self.now (specs.hundredth percentile) }
+    {
+        self.value_at_quantile(floats::hundredth(percentile))
+    }
+
+    /// The share of values that are up to `value` or equivalent to it. It is 1 if there are no values.
+    pub fn quantile_below(&self, value: u64) -> f64
+        ensures { specs.f64.forget_nan_bits result ≡ specs.quantile_below self.now value }
+    {
+        if self.total == 0 {
+            return 1.0;
+        }
+        let end = self.index_or_last(value) + 1;
+        let exact = self.total != u64::MAX;
+        let part = if !exact || end <= self.counts.len() / 2 {
+            counts::sum(&self.counts[..end], exact)
+        } else {
+            self.total - counts::sum(&self.counts[end..], exact)
+        };
+        floats::share(part, self.total)
+    }
+
+    pub fn percentile_below(&self, value: u64) -> f64
+        ensures {
+            specs.f64.forget_nan_bits result ≡ specs.times_hundred (specs.quantile_below self.now value)
+        }
+    {
+        floats::times_hundred(self.quantile_below(value))
+    }
+
+    /// How many values were recorded that are equivalent to `value`. One beyond the last bucket counts as in it.
+    #[inline]
+    pub fn count_at(&self, value: u64) -> u64
+        ensures { result ≡ specs.count_at self.now value }
+    {
+        self.counts[self.index_or_last(value)]
+    }
+
+    /// How many values are in the buckets from that of `low` to that of `high`, or `u64::MAX` if they are more.
+    pub fn count_between(&self, low: u64, high: u64) -> u64
+        ensures { result ≡ specs.count_between self.now low high }
+    {
+        let start = self.index_or_last(low);
+        let end = self.index_or_last(high) + 1;
+        if end <= start {
+            return 0;
+        }
+        counts::sum(&self.counts[start..end], self.total != u64::MAX)
+    }
+
+    #[inline]
+    fn index_or_last(&self, value: u64) -> usize
+        ensures is { result ≡ specs.index_or_last self.now value }
+        ensures inside { result < length self.now.counts }
+        ensures small { result + 1 < 2 ^ 64 }
+    {
+        self.layout.index(value).min(self.counts.len() - 1)
+    }
+
+    /// The mean, with each value taken as the middle one of its bucket. It is 0 if there are no values.
+    pub fn mean(&self) -> f64 {
+        let mut sum = 0.0;
+        for i in 0..self.used() {
+            let count = self.counts[i];
+            if count != 0 {
+                sum = floats::mean_step(sum, self.middle(i), count, self.total);
+            }
+        }
+        sum
+    }
+
+    /// The standard deviation, with each value taken as the middle one of its bucket. It is 0 if there are no values.
+    pub fn stdev(&self) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        let mean = self.mean();
+        let mut sum = 0.0;
+        for i in 0..self.used() {
+            let count = self.counts[i];
+            if count != 0 {
+                sum = floats::spread_step(sum, mean, self.middle(i), count);
+            }
+        }
+        floats::root_of_share(sum, self.total)
+    }
+
+    /// One more than the bucket of the greatest value.
+    #[inline]
+    fn used(&self) -> usize
+        ensures is { result ≡ specs.index (specs.scale self.now) self.now.greatest + 1 }
+        ensures inside { result ≤ length self.now.counts }
+    {
+        self.layout.index(self.greatest) + 1
+    }
+
+    /// The middle value of a bucket.
+    #[inline]
+    fn middle(&self, i: usize) -> u64
+        requires { i < length self.now.counts }
+    {
+        self.layout.median(self.layout.first(i))
+    }
+
+    // ---- Equivalent values
+
+    /// Whether two values are counted together.
+    #[inline]
+    pub fn equivalent(&self, value1: u64, value2: u64) -> bool
+        ensures {
+            let c = specs.scale self.now in result ≡ eqb (specs.lowest c value1) (specs.lowest c value2)
+        }
+    {
+        self.lowest_equivalent(value1) == self.lowest_equivalent(value2)
+    }
+
+    /// The lowest value that is counted together with this one.
+    #[inline]
+    pub fn lowest_equivalent(&self, value: u64) -> u64
+        ensures { result ≡ specs.lowest (specs.scale self.now) value }
+    {
+        self.layout.lowest(value)
+    }
+
+    /// The highest one.
+    #[inline]
+    pub fn highest_equivalent(&self, value: u64) -> u64
+        ensures { result ≡ specs.highest (specs.scale self.now) value }
+    {
+        self.layout.highest(value)
+    }
+
+    /// The middle one, rounded up.
+    #[inline]
+    pub fn median_equivalent(&self, value: u64) -> u64
+        ensures { result ≡ specs.median (specs.scale self.now) value }
+    {
+        self.layout.median(value)
+    }
+
+    /// The first value after them, or `u64::MAX` if that is no u64.
+    #[inline]
+    pub fn next_non_equivalent(&self, value: u64) -> u64
+        ensures { result ≡ specs.next (specs.scale self.now) value }
+    {
+        self.layout.next(value)
+    }
+
+    /// How many values are counted together with this one, itself included.
+    #[inline]
+    pub fn equivalent_range(&self, value: u64) -> u64
+        ensures { result ≡ specs.width (specs.scale self.now) value }
+    {
+        self.layout.width(value)
+    }
+}

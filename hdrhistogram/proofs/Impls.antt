@@ -1,0 +1,38 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The laws of `==`.
+from RattleGenerated.Prelude use ThisTarget
+mod impl_proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+use Rattle.core.specs.Lemmas.Traits.Cmp as laws
+use Rattle.core.specs.Lemmas.Traits.PartialCmp as partial_laws
+use Rattle.core.specs.Traits.Cmp as cmp
+from Rattle.hdrhistogram.specs.States use key, same
+from Rattle.hdrhistogram.specs.Lemmas.States use last_at, used_inside
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+numbers : cmp.IsEquivalence eqb
+numbers = record {
+  refl = λ x. grind only;
+  symm = λ x y. grind only;
+  congr = λ x y z e. grind only (e);
+}
+
+all : cmp.IsEquivalence same
+all =
+    let lists = laws.list_equal numbers in
+    record {
+      refl = λ x. lists.refl (key x);
+      symm = λ x y. lists.symm (key x) (key y);
+      congr = λ x y z. lists.congr (key x) (key y) (key z);
+    }
+
+pub impl-PartialEq-for-Histogram-laws : cmp.IsPartialEquivalence same
+impl-PartialEq-for-Histogram-laws = partial_laws.of_equivalence all
+
+pub impl-Eq-for-Histogram-laws : cmp.IsEquivalence same
+impl-Eq-for-Histogram-laws = all

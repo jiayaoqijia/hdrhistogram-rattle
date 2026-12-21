@@ -1,0 +1,1110 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The goals of `Histogram`.
+from RattleGenerated.Prelude use ThisTarget
+mod Histograms {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.hdrhistogram.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Traits.Clone use exact_copies
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Traits.Clone use AreClones, Appends, Equal, all_equal, or_itself
+from Rattle.hdrhistogram.specs.Counts use
+    drained, first_used, greatest_of, least_of, position, poured, put, saturated, sum, top
+from Rattle.hdrhistogram.specs.Floats use share
+from Rattle.hdrhistogram.specs.Scales use Scale, first, highest, index, last, lowest, scale_for, width
+from Rattle.hdrhistogram.specs.States use
+    Sound, State, accepts, bins, cleared, empty, filled, fits, grown, count_up_to, index_or_last, lowered, measured, noted, peak,
+    recorded, reset, scale, state, total, with_room, with_room_for
+from Rattle.hdrhistogram.specs.Lemmas.Counts use
+    element, first_none, poured_length, put_length, sum-append, sum-put, sum-replicate, sum-split, sum_from
+from Rattle.hdrhistogram.specs.Lemmas.States use
+    all_sound, bins_end, bucket_fits, cleared_sound, empty_sound, ends_fit, filled_keeps, first_at_used, greatest_step,
+    high_inside, index_bins, last_at, last_next, least_step, measured_sound, noted_sound, reaches, recorded_keeps,
+    greatest_small, reset_sound, room_index, room_sound, used_inside, value_between
+from Rattle.hdrhistogram.specs.Lemmas.Scales use first_mono, first_rises, index_mono, log2_below
+from Rattle.hdrhistogram.specs.Answers use creation, record_result
+from Rattle.hdrhistogram.types use
+    SigFigExceedsMax, ValueOutOfRangeResizeDisabled, errors-CreationError, errors-RecordError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop-take, get_elem?, get_or, length, length-append, length-drop, length-replicate, replicate, set, take, take_of_length-le
+from native.Nat use div-zero, pow-le-pow_right
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the library does to a list
+
+-- `resize` to a greater length
+longer : (old new : List ℕ) (count : ℕ) → length old ≤ count
+    → Appends (or_itself Equal) (take count old) (replicate (count - length old) 0) new
+    → new ≡ old ++ replicate (count - length old) 0
+longer old new count fits_in (copies, same, is) =
+    is
+    ∙ ap (λ front. front ++ copies) (take_of_length-le old fits_in)
+    ∙ ap (λ back. old ++ back) (exact_copies Equal (replicate (count - length old) 0) copies same (λ _ _ e. e))
+
+padded_sum : (xs : List ℕ) (n : ℕ) → sum xs ≡ sum (xs ++ replicate n 0)
+padded_sum xs n = omega only (sum-append xs (replicate n 0), sum-replicate n)
+
+-- ---- Goals of the scans
+
+pub counts-greatest-last-requires : needs.counts-greatest-last-requires-goal
+counts-greatest-last-requires known =
+    let xs = known.args.counts.now in
+    let c = known.args.layout in
+    let i = known.in-Some.field-0 in
+    let here = used_inside xs i (last_at xs i (sym known.last_used.ensures.value ∙ known.in-Some.is)).0 in
+    let next : i + 1 ≡ suc i = omega only in
+    omega only (known.requires, first_mono c (suc i) (length xs) here, ap (first c) next, first_rises c i)
+
+least_there : (xs rest : List ℕ) (i : ℕ) → rest ≡ drop 1 xs → first_used rest ≡ some i → i + 1 < length xs
+least_there xs rest i cut is =
+    omega only (used_inside rest i (first_at_used rest i is).0, ap length cut, length-drop 1 xs)
+
+pub counts-least-overflow_add-result : needs.counts-least-overflow_add-result-goal
+counts-least-overflow_add-result known =
+    omega only (known.ranges.counts-length,
+      least_there known.args.counts.now known.index.result.now known.in-Some.field-0 known.index.ensures.value
+        (sym known.first_used.ensures.value ∙ known.in-Some.is))
+
+pub counts-least-first-requires : needs.counts-least-first-requires-goal
+counts-least-first-requires known =
+    let c = known.args.layout in
+    let i = known.in-Some.field-0 + 1 in
+    let here = least_there known.args.counts.now known.index.result.now known.in-Some.field-0 known.index.ensures.value
+      (sym known.first_used.ensures.value ∙ known.in-Some.is) in
+    omega only (known.requires.small, first_mono c (suc (known.in-Some.field-0 + 1)) (length known.args.counts.now) here,
+      first_rises c (known.in-Some.field-0 + 1))
+
+-- ---- Making one
+
+few_half : (digits : ℕ) → digits ≤ 5 → log2 (2 * 10 ^ digits - 1) ≤ 17
+few_half digits few =
+    let less : 10 ^ digits ≤ 10 ^ 5 = pow-le-pow_right {n = 10} omega few in
+    log2_below 17 (2 * 10 ^ digits - 1) (omega only (less))
+
+creation_from_one : (digits : ℕ) → creation 1 2 digits ≡ cond (leb digits 5) (Ok (empty 1 2 digits)) (Err SigFigExceedsMax)
+creation_from_one digits =
+    let cases : (digits ≤ 5) ⊎ (5 < digits) = omega only in
+    elim cases [
+      | inl few ↦
+        let one : ltb 5 digits ≡ false = grind only (few) in
+        let two : leb digits 5 ≡ true = grind only (few) in
+        let three : leb (0 + log2 (2 * 10 ^ digits - 1)) 62 ≡ true = grind only (few_half digits few) in
+        rw (one, two, three) refl
+      | inr many ↦
+        let one : ltb 5 digits ≡ true = grind only (many) in
+        let two : leb digits 5 ≡ false = grind only (many) in
+        rw (one, two) refl
+    ]
+
+pub impl-Histogram-new-returns-in_err-made : needs.impl-Histogram-new-returns-in_err-made-goal
+impl-Histogram-new-returns-in_err-made known =
+    let found = sym known.in_err-made.is ∙ known.new_with_bounds-made.ensures.value
+      ∙ creation_from_one known.args.sigfig in
+    go (leb known.args.sigfig 5) found
+  where
+    go : (test : Bool) {h g : State} {e : errors-CreationError}
+        → Err e ≡ cond {A = Result State errors-CreationError} test (Ok h) (Err SigFigExceedsMax)
+        → Err e ≡ cond {A = Result State errors-CreationError} test (Ok g) (Err SigFigExceedsMax)
+    go true clash = absurd (cc only (clash))
+    go false is = is
+
+pub impl-Histogram-new_with_bounds-invariant_of-result : needs.impl-Histogram-new_with_bounds-invariant_of-result-goal
+impl-Histogram-new_with_bounds-invariant_of-result known =
+    let low = known.args.low in
+    let digits = known.args.sigfig in
+    let c = scale_for low digits in
+    let found : cond (leb (c.unit + c.half) 62) (some c) none ≡ some known.in-Some.field-0 =
+      sym known.new-layout.ensures.value ∙ known.in-Some.is in
+    let (narrow, same) = chosen (c.unit + c.half) c known.in-Some.field-0 found in
+    let is : known.vec!from_zero.result ≡ (empty low known.args.high digits).counts =
+      known.vec!from_zero.ensures.elements
+      ∙ ap (λ n. replicate n 0) (known.vec!bins.ensures.value ∙ ap (λ s. bins s known.args.high) same) in
+    record {
+      layout_is = same;
+      total_is = sym (ap (λ l. saturated (sum l)) is ∙ ap saturated (sum-replicate (bins c known.args.high)));
+      sound = subst (λ l. Sound (state false low known.args.high digits l top 0)) (sym is)
+        (empty_sound low known.args.high digits known.if-low-lt1.is known.if-high-low.is
+          (omega only (known.ranges.high)) known.if-sigfig-gt5.is narrow);
+    }
+  where
+    chosen : (n : ℕ) (c d : Scale) → cond (leb n 62) (some c) none ≡ some d → (n ≤ 62) × (d ≡ c)
+    chosen n c d found =
+        let cases : (n ≤ 62) ⊎ (62 < n) = omega only in
+        elim cases [
+          | inl less ↦
+            let test : leb n 62 ≡ true = grind only (less) in
+            let plain : some c ≡ some d = sym (ap (λ b. cond b (some c) none) test) ∙ found in
+            (less, sym (cc only (plain)))
+          | inr more ↦
+            let test : leb n 62 ≡ false = grind only (more) in
+            let clash : none ≡ some d = sym (ap (λ b. cond b (some c) none) test) ∙ found in
+            absurd (cc only (clash))
+        ]
+
+pub impl-Histogram-new_from-invariant_of-result : needs.impl-Histogram-new_from-invariant_of-result-goal
+impl-Histogram-new_from-invariant_of-result known =
+    let self = known.fields_of-source in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let is : known.vec!from_zero.result ≡ replicate (length self.counts) 0 =
+      known.vec!from_zero.ensures.elements ∙ ap (λ n. replicate n 0) known.vec!len.ensures.value in
+    record {
+      layout_is = known.invariant_of-source.layout_is;
+      total_is = sym (ap (λ l. saturated (sum l)) is ∙ ap saturated (sum-replicate (length self.counts)));
+      sound = subst (λ l. Sound (state self.auto_resize self.low self.high self.digits l top 0)) (sym is)
+        (reset_sound h known.invariant_of-source.sound);
+    }
+
+-- ---- Recording
+
+pub impl-Histogram-record_n-record_at-requires : needs.impl-Histogram-record_n-record_at-requires-goal
+impl-Histogram-record_n-record_at-requires known =
+    let self = known.fields_of-self in
+    let h = known.args.self.old in
+    let at : known.index-i.result ≡ index (scale h) known.args.value =
+      known.index-i.ensures.value
+      ∙ ap (λ s. index s known.args.value) (known.invariant_of-self.layout_is ∙ ap scale (sym self.is)) in
+    elim known.if-i-len.branch [
+      | inl way ↦
+        let is : known.if-i-len.self ≡ with_room h known.args.value = way.self-is ∙ way.grow_for.ensures.value in
+        rw is (let (room, same) = room_index h known.args.value in
+          (at ∙ ap (λ s. index s known.args.value) (sym same), omega only (at, room)))
+      | inr way ↦
+        rw way.self-is (at, omega only (way.if-i-len.is, known.len.ensures.value, ap (λ s. length s.counts) self.is))
+    ]
+
+pub impl-Histogram-saturating_record_n-record_at-else-i-len-requires :
+    needs.impl-Histogram-saturating_record_n-record_at-else-i-len-requires-goal
+impl-Histogram-saturating_record_n-record_at-else-i-len-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let at = known.index.ensures.value ∙ ap (λ s. index s self.high) known.invariant_of-self.layout_is in
+    rw self.is (at, omega only (at, high_inside h known.invariant_of-self.sound))
+
+-- What `record_at` leaves
+same_state : (h : State) (v n : ℕ) {counts : List ℕ} {least greatest : ℕ}
+    → counts ≡ put h.counts (index (scale h) v) n → least ≡ lowered (scale h) h.least v
+    → greatest ≡ max h.greatest (highest (scale h) v)
+    → state h.auto h.low h.high h.digits counts least greatest ≡ noted h v n
+same_state h v n one two three =
+    ap (λ l. state h.auto h.low h.high h.digits l _ _) one
+    ∙ ap (λ m. state h.auto h.low h.high h.digits _ m _) two
+    ∙ ap (λ m. state h.auto h.low h.high h.digits _ _ m) three
+
+written : (xs old new now : List ℕ) (i k n x r : ℕ) → k ≡ i → ¬ (n ≡ 0) → old ≡ xs → get_elem? old k ≡ some x
+    → r ≡ saturated (x + n) → new ≡ set old k r → new ≡ now → now ≡ put xs i n
+written xs old new now i k n x r at more start found is after end =
+    let test : eqb n 0 ≡ false = grind only (more) in
+    let there : get_elem? xs i ≡ some x =
+      ap (λ l. get_elem? l i) (sym start) ∙ ap (get_elem? old) (sym at) ∙ found in
+    sym end ∙ after ∙ (rw (test, start, at, is, sym (element xs i there)) refl)
+
+-- The new greatest and least value are those of the definition.
+greatest_is : (h : State) → Sound h → (v new : ℕ)
+    → ((h.greatest ≤ v) × (new ≡ highest (scale h) v)) ⊎ ((v < h.greatest) × (new ≡ h.greatest))
+    → new ≡ max h.greatest (highest (scale h) v)
+greatest_is h sound v new way =
+    let (up, same) = greatest_step (scale h) h.greatest v sound.greatest_ends in
+    elim way [ inl (test, is) ↦ is ∙ up test | inr (test, is) ↦ is ∙ same test ]
+
+least_is : (h : State) → Sound h → (v new : ℕ) → v ≤ top
+    → ((v ≤ h.least) × ¬ (index (scale h) v ≡ 0) × (new ≡ lowest (scale h) v))
+      ⊎ (((h.least < v) ⊎ (index (scale h) v ≡ 0)) × (new ≡ h.least))
+    → new ≡ lowered (scale h) h.least v
+least_is h sound v new small way =
+    let (down, same) = least_step (scale h) h.least v small sound.least_starts in
+    let cases : (index (scale h) v ≡ 0) ⊎ (0 < index (scale h) v) = omega only in
+    elim cases [
+      | inl zero_at ↦
+        let test : eqb (index (scale h) v) 0 ≡ true = grind only (zero_at) in
+        rw test (elim way [ inl (_, isnt, _) ↦ absurd (isnt zero_at) | inr (_, is) ↦ is ])
+      | inr more ↦
+        let test : eqb (index (scale h) v) 0 ≡ false = grind only (more) in
+        rw test (elim way [
+          | inl (less, _, is) ↦ is ∙ down less
+          | inr (why, is) ↦ is ∙ elim why [ inl past ↦ same past | inr zero_at ↦ absurd (omega only (more, zero_at)) ]
+        ])
+    ]
+
+pub impl-Histogram-record_at-invariant_of-self : needs.impl-Histogram-record_at-invariant_of-self-goal
+impl-Histogram-record_at-invariant_of-self known =
+    let self = known.fields_of-self in
+    let v = known.args.value in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let at : known.args.i ≡ index (scale h) v = known.requires.0 ∙ ap (λ s. index (scale s) v) self.is in
+    let counts : known.borrow-deref_mut.new ≡ put self.counts (index (scale h) v) known.args.count =
+      written self.counts known.deref_mut.result.old known.deref_mut.result.new known.borrow-deref_mut.new
+        (index (scale h) v) known.args.i known.args.count known.element-value.value
+        known.saturating_add-deref_mut.result at known.if-count-eq0.is known.deref_mut.ensures.before
+        (ap (λ l. get_elem? l known.args.i) (known.deref_mut.ensures.before ∙ sym known.deref.ensures.value)
+          ∙ known.element-value.is)
+        known.saturating_add-deref_mut.ensures.value known.end-value known.deref_mut.ensures.after in
+    let greatest = greatest_is h inv.sound v known.if-value-greatest.self-greatest (
+      elim known.if-value-greatest.branch [
+        | inl way ↦ inl (way.if-value-greatest.is, way.self-greatest-is ∙ way.highest-greatest.ensures.value
+            ∙ ap (λ s. highest s v) inv.layout_is)
+        | inr way ↦ inr (way.if-value-greatest.is, way.self-greatest-is)
+      ]) in
+    let least = least_is h inv.sound v known.after-if-value-least.self-least (omega only (known.ranges.value)) (
+      elim known.after-if-value-least.branch [
+        | inl way ↦ inl (way.if-value-least.is, (λ none_at. way.if-i-ne0.is (at ∙ none_at)),
+            way.self-least-is ∙ way.lowest-least.ensures.is ∙ ap (λ s. lowest s v) inv.layout_is)
+        | inr way ↦
+          inr ( elim way.not-then-value-least.branch [
+                  | inl why ↦ inl why.if-value-least.is
+                  | inr why ↦ inr (sym at ∙ why.if-i-ne0.is)
+                ]
+              , way.self-least-is )
+      ]) in
+    let same = same_state h v known.args.count counts least greatest in
+    let inside : index (scale h) v < length self.counts =
+      omega only (at, known.requires.1, ap (λ s. length s.counts) self.is) in
+    let small : get_or self.counts (index (scale h) v) 0 ≤ top =
+      let found = element known.deref.result.now known.args.i known.element-value.is in
+      let there : get_or self.counts (index (scale h) v) 0 ≡ known.element-value.value =
+        ap (λ l. get_or l (index (scale h) v) 0) (sym known.deref.ensures.value)
+        ∙ ap (λ i. get_or known.deref.result.now i 0) (sym at) ∙ found in
+      omega only (there, known.ranges-value.value) in
+    record {
+      layout_is = inv.layout_is;
+      total_is =
+        known.saturating_add-total.ensures.value ∙ ap (λ n. saturated (n + known.args.count)) inv.total_is
+        ∙ sym (sum-put self.counts (index (scale h) v) known.args.count inside small)
+        ∙ ap (λ l. saturated (sum l)) (sym counts);
+      sound = subst Sound (sym same) (noted_sound h inv.sound v known.args.count inside);
+    }
+
+pub impl-Histogram-record_at-returns : needs.impl-Histogram-record_at-returns-goal
+impl-Histogram-record_at-returns known =
+    let self = known.fields_of-self in
+    let v = known.args.value in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let at : known.args.i ≡ index (scale h) v = known.requires.0 ∙ ap (λ s. index (scale s) v) self.is in
+    let counts : known.borrow-deref_mut.new ≡ put self.counts (index (scale h) v) known.args.count =
+      written self.counts known.deref_mut.result.old known.deref_mut.result.new known.borrow-deref_mut.new
+        (index (scale h) v) known.args.i known.args.count known.element-value.value
+        known.saturating_add-deref_mut.result at known.if-count-eq0.is known.deref_mut.ensures.before
+        (ap (λ l. get_elem? l known.args.i) (known.deref_mut.ensures.before ∙ sym known.deref.ensures.value)
+          ∙ known.element-value.is)
+        known.saturating_add-deref_mut.ensures.value known.end-value known.deref_mut.ensures.after in
+    let greatest = greatest_is h inv.sound v known.if-value-greatest.self-greatest (
+      elim known.if-value-greatest.branch [
+        | inl way ↦ inl (way.if-value-greatest.is, way.self-greatest-is ∙ way.highest-greatest.ensures.value
+            ∙ ap (λ s. highest s v) inv.layout_is)
+        | inr way ↦ inr (way.if-value-greatest.is, way.self-greatest-is)
+      ]) in
+    let least = least_is h inv.sound v known.after-if-value-least.self-least (omega only (known.ranges.value)) (
+      elim known.after-if-value-least.branch [
+        | inl way ↦ inl (way.if-value-least.is, (λ none_at. way.if-i-ne0.is (at ∙ none_at)),
+            way.self-least-is ∙ way.lowest-least.ensures.is ∙ ap (λ s. lowest s v) inv.layout_is)
+        | inr way ↦
+          inr ( elim way.not-then-value-least.branch [
+                  | inl why ↦ inl why.if-value-least.is
+                  | inr why ↦ inr (sym at ∙ why.if-i-ne0.is)
+                ]
+              , way.self-least-is )
+      ]) in
+    let same = same_state h v known.args.count counts least greatest in
+    let test : eqb known.args.count 0 ≡ false = grind only (known.if-count-eq0.is) in
+    known.end-self ∙ same ∙ (rw (self.is, test) refl)
+
+pub impl-Histogram-grow_for-last-high-requires : needs.impl-Histogram-grow_for-last-high-requires-goal
+impl-Histogram-grow_for-last-high-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let v = known.args.value in
+    let is : known.bins-bins.result ≡ bins (scale h) v = known.bins-bins.ensures.value ∙ ap (λ s. bins s v) inv.layout_is in
+    let end = bins_end (scale h) v inv.sound.narrow known.ranges.value in
+    let next = last_next (scale h) v in
+    rw (inv.layout_is, is, next) (omega only (end, first_mono (scale h) 1 (bins (scale h) v)
+      (omega only (index_bins (scale h) v)), first_rises (scale h) 0))
+
+pub impl-Histogram-grow_for-invariant_of-self : needs.impl-Histogram-grow_for-invariant_of-self-goal
+impl-Histogram-grow_for-invariant_of-self known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let v = known.args.value in
+    let size : known.bins-bins.result ≡ bins (scale h) v = known.bins-bins.ensures.value ∙ ap (λ s. bins s v) inv.layout_is in
+    let beyond : length self.counts ≤ index (scale h) v =
+      subst (λ s. length s.counts ≤ index (scale s) v) self.is known.requires in
+    let less : length self.counts ≤ known.bins-bins.result = omega only (size, beyond, index_bins (scale h) v) in
+    let counts : known.borrow-resize.new ≡ self.counts ++ replicate (bins (scale h) v - length self.counts) 0 =
+      longer self.counts known.borrow-resize.new known.bins-bins.result less known.resize.ensures.value
+      ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+    let high : known.last-high.result ≡ last (scale h) (bins (scale h) v - 1) =
+      known.last-high.ensures.value ∙ ap (λ n. last self.layout (n - 1)) size
+      ∙ ap (λ s. last s (bins (scale h) v - 1)) inv.layout_is in
+    let same : state self.auto_resize self.low known.last-high.result self.digits known.borrow-resize.new self.least self.greatest
+        ≡ grown h v (last (scale h) (bins (scale h) v - 1)) =
+      ap (λ n. state self.auto_resize self.low n self.digits known.borrow-resize.new self.least self.greatest) high
+      ∙ ap (λ l. state self.auto_resize self.low (last (scale h) (bins (scale h) v - 1)) self.digits l self.least self.greatest) counts in
+    record {
+      layout_is = inv.layout_is;
+      total_is =
+        inv.total_is
+        ∙ ap saturated (padded_sum self.counts (bins (scale h) v - length self.counts))
+        ∙ ap (λ l. saturated (sum l)) (sym counts);
+      sound = subst Sound (sym same) (room_sound h inv.sound v (omega only (known.ranges.value)) beyond);
+    }
+
+pub impl-Histogram-grow_for-returns : needs.impl-Histogram-grow_for-returns-goal
+impl-Histogram-grow_for-returns known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let v = known.args.value in
+    let size : known.bins-bins.result ≡ bins (scale h) v = known.bins-bins.ensures.value ∙ ap (λ s. bins s v) inv.layout_is in
+    let beyond : length self.counts ≤ index (scale h) v =
+      subst (λ s. length s.counts ≤ index (scale s) v) self.is known.requires in
+    let less : length self.counts ≤ known.bins-bins.result = omega only (size, beyond, index_bins (scale h) v) in
+    let counts : known.borrow-resize.new ≡ self.counts ++ replicate (bins (scale h) v - length self.counts) 0 =
+      longer self.counts known.borrow-resize.new known.bins-bins.result less known.resize.ensures.value
+      ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+    let high : known.last-high.result ≡ last (scale h) (bins (scale h) v - 1) =
+      known.last-high.ensures.value ∙ ap (λ n. last self.layout (n - 1)) size
+      ∙ ap (λ s. last s (bins (scale h) v - 1)) inv.layout_is in
+    let same : state self.auto_resize self.low known.last-high.result self.digits known.borrow-resize.new self.least self.greatest
+        ≡ grown h v (last (scale h) (bins (scale h) v - 1)) =
+      ap (λ n. state self.auto_resize self.low n self.digits known.borrow-resize.new self.least self.greatest) high
+      ∙ ap (λ l. state self.auto_resize self.low (last (scale h) (bins (scale h) v - 1)) self.digits l self.least self.greatest) counts in
+    let test : fits h v ≡ false = grind only (beyond) in
+    known.end-self ∙ same ∙ (rw (self.is, test) refl)
+
+-- ---- Emptying
+
+zeroed : (old new now later : List ℕ) → old ≡ now → AreClones (or_itself Equal) (replicate (length old) 0) new
+    → new ≡ later → later ≡ replicate (length now) 0
+zeroed old new now later start copies end =
+    sym end ∙ exact_copies Equal (replicate (length old) 0) new copies (λ _ _ e. e) ∙ ap (λ l. replicate (length l) 0) start
+
+pub impl-Histogram-clear-invariant_of-self : needs.impl-Histogram-clear-invariant_of-self-goal
+impl-Histogram-clear-invariant_of-self known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let is = zeroed known.deref_mut.result.old known.deref_mut.result.new self.counts known.borrow-deref_mut.new
+      known.deref_mut.ensures.before known.fill.ensures.value known.deref_mut.ensures.after in
+    record {
+      layout_is = inv.layout_is;
+      total_is = sym (ap (λ l. saturated (sum l)) is ∙ ap saturated (sum-replicate (length self.counts)));
+      sound = subst (λ l. Sound (state self.auto_resize self.low self.high self.digits l self.least self.greatest)) (sym is)
+        (cleared_sound h inv.sound);
+    }
+
+pub impl-Histogram-reset-invariant_of-self : needs.impl-Histogram-reset-invariant_of-self-goal
+impl-Histogram-reset-invariant_of-self known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let is : self.counts ≡ replicate (length self.counts) 0 =
+      let one : self.counts ≡ replicate (length known.args.self.old.counts) 0 =
+        ap (λ s. s.counts) (sym self.is ∙ known.clear.ensures.value) in
+      one ∙ ap (λ n. replicate n 0) (sym (ap length one ∙ length-replicate {A = ℕ} (length known.args.self.old.counts) 0)) in
+    record {
+      layout_is = inv.layout_is;
+      total_is = inv.total_is;
+      sound = subst (λ l. Sound (state self.auto_resize self.low self.high self.digits l top 0)) (sym is)
+        (reset_sound h inv.sound);
+    }
+
+-- ---- Two histograms
+
+target_scale : (h source : State) → scale (with_room_for h source) ≡ scale h
+target_scale h source = go (fits h (peak source))
+  where
+    go : (test : Bool) → scale (cond test h (grown h source.greatest source.greatest)) ≡ scale h
+    go true = refl
+    go false = refl
+
+fits_size : (c : Scale) (h : State) → Sound h → c ≡ scale h → {xs ys : List ℕ} → xs ≡ ys → length ys ≡ length h.counts
+    → first c (length xs) ≤ 2 ^ 64
+fits_size c h sound c_is xs_is long =
+    rw (c_is, xs_is, long) (ends_fit h sound)
+
+pub impl-Histogram-add-pour-requires : needs.impl-Histogram-add-pour-requires-goal
+impl-Histogram-add-pour-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    -- With the buckets that `add` made
+    let target = with_room_for h source in
+    let rooms : (state self.auto_resize self.low known.if-index-len.self-high self.digits known.if-index-len.self-counts self.least self.greatest
+          ≡ with_room_for h source) × Sound (with_room_for h source) × (index (scale h) (peak source) < length (with_room_for h source).counts) =
+      elim known.if-index-len.branch [
+        | inl way ↦
+          let beyond : length self.counts ≤ index (scale h) (peak source) =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ false = grind only (beyond) in
+          let below : peak source ≤ from.greatest = (value_between (scale source) from.greatest).0 in
+          let further = index_mono (scale h) (peak source) from.greatest below in
+          let size : way.bins.result ≡ bins (scale h) from.greatest =
+            way.bins.ensures.value ∙ ap (λ s. bins s from.greatest) inv.layout_is in
+          let more = index_bins (scale h) from.greatest in
+          let counts : known.if-index-len.self-counts
+              ≡ self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0 =
+            way.self-counts-is
+            ∙ longer self.counts way.borrow-resize.new way.bins.result (omega only (size, beyond, further, more))
+                way.resize.ensures.value
+            ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+          let sound = all_sound h inv.sound (peak source) from.greatest below
+            (greatest_small source inv_from.sound) beyond in
+          let long : length (self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0)
+              ≡ bins (scale h) from.greatest = sound.covered in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low from.greatest self.digits l self.least self.greatest) counts
+            , sound
+            , omega only (long, further, more) )
+        | inr way ↦
+          let inside : index (scale h) (peak source) < length self.counts =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ true = grind only (inside) in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low self.high self.digits l self.least self.greatest) way.self-counts-is
+            , inv.sound
+            , inside )
+      ] in
+    let (made, sound, inside) = rooms in
+    let held : known.if-index-len.self-counts ≡ target.counts = ap (λ s. s.counts) made in
+    rw (inv.layout_is, inv_from.layout_is, known.deref.ensures.value, known.deref_mut.ensures.before, held)
+      (reaches (scale h) source inv_from.sound (length target.counts) inside)
+
+pub impl-Histogram-add-greatest-greatest-requires : needs.impl-Histogram-add-greatest-greatest-requires-goal
+impl-Histogram-add-greatest-greatest-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    -- With the buckets that `add` made
+    let target = with_room_for h source in
+    let rooms : (state self.auto_resize self.low known.if-index-len.self-high self.digits known.if-index-len.self-counts self.least self.greatest
+          ≡ with_room_for h source) × Sound (with_room_for h source) × (index (scale h) (peak source) < length (with_room_for h source).counts) =
+      elim known.if-index-len.branch [
+        | inl way ↦
+          let beyond : length self.counts ≤ index (scale h) (peak source) =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ false = grind only (beyond) in
+          let below : peak source ≤ from.greatest = (value_between (scale source) from.greatest).0 in
+          let further = index_mono (scale h) (peak source) from.greatest below in
+          let size : way.bins.result ≡ bins (scale h) from.greatest =
+            way.bins.ensures.value ∙ ap (λ s. bins s from.greatest) inv.layout_is in
+          let more = index_bins (scale h) from.greatest in
+          let counts : known.if-index-len.self-counts
+              ≡ self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0 =
+            way.self-counts-is
+            ∙ longer self.counts way.borrow-resize.new way.bins.result (omega only (size, beyond, further, more))
+                way.resize.ensures.value
+            ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+          let sound = all_sound h inv.sound (peak source) from.greatest below
+            (greatest_small source inv_from.sound) beyond in
+          let long : length (self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0)
+              ≡ bins (scale h) from.greatest = sound.covered in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low from.greatest self.digits l self.least self.greatest) counts
+            , sound
+            , omega only (long, further, more) )
+        | inr way ↦
+          let inside : index (scale h) (peak source) < length self.counts =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ true = grind only (inside) in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low self.high self.digits l self.least self.greatest) way.self-counts-is
+            , inv.sound
+            , inside )
+      ] in
+    let (made, sound, inside) = rooms in
+    let held : known.if-index-len.self-counts ≡ target.counts = ap (λ s. s.counts) made in
+    let counts : known.borrow-deref_mut.new ≡ poured (scale h) (scale source) 0 from.counts target.counts =
+      sym known.deref_mut.ensures.after ∙ known.pour.ensures.is
+      ∙ ap (λ s. poured s from.layout 0 known.deref.result.now known.deref_mut.result.old) inv.layout_is
+      ∙ ap (λ s. poured (scale h) s 0 known.deref.result.now known.deref_mut.result.old) inv_from.layout_is
+      ∙ ap (λ l. poured (scale h) (scale source) 0 l known.deref_mut.result.old) known.deref.ensures.value
+      ∙ ap (poured (scale h) (scale source) 0 from.counts) (known.deref_mut.ensures.before ∙ held) in
+    let long = poured_length (scale h) (scale source) 0 from.counts target.counts in
+    fits_size self.layout target sound (inv.layout_is ∙ sym (target_scale h source)) (known.deref-3.ensures.value ∙ counts) long
+
+pub impl-Histogram-add-least-least-requires-clause-small : needs.impl-Histogram-add-least-least-requires-clause-small-goal
+impl-Histogram-add-least-least-requires-clause-small known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    -- With the buckets that `add` made
+    let target = with_room_for h source in
+    let rooms : (state self.auto_resize self.low known.if-index-len.self-high self.digits known.if-index-len.self-counts self.least self.greatest
+          ≡ with_room_for h source) × Sound (with_room_for h source) × (index (scale h) (peak source) < length (with_room_for h source).counts) =
+      elim known.if-index-len.branch [
+        | inl way ↦
+          let beyond : length self.counts ≤ index (scale h) (peak source) =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ false = grind only (beyond) in
+          let below : peak source ≤ from.greatest = (value_between (scale source) from.greatest).0 in
+          let further = index_mono (scale h) (peak source) from.greatest below in
+          let size : way.bins.result ≡ bins (scale h) from.greatest =
+            way.bins.ensures.value ∙ ap (λ s. bins s from.greatest) inv.layout_is in
+          let more = index_bins (scale h) from.greatest in
+          let counts : known.if-index-len.self-counts
+              ≡ self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0 =
+            way.self-counts-is
+            ∙ longer self.counts way.borrow-resize.new way.bins.result (omega only (size, beyond, further, more))
+                way.resize.ensures.value
+            ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+          let sound = all_sound h inv.sound (peak source) from.greatest below
+            (greatest_small source inv_from.sound) beyond in
+          let long : length (self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0)
+              ≡ bins (scale h) from.greatest = sound.covered in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low from.greatest self.digits l self.least self.greatest) counts
+            , sound
+            , omega only (long, further, more) )
+        | inr way ↦
+          let inside : index (scale h) (peak source) < length self.counts =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ true = grind only (inside) in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low self.high self.digits l self.least self.greatest) way.self-counts-is
+            , inv.sound
+            , inside )
+      ] in
+    let (made, sound, inside) = rooms in
+    let held : known.if-index-len.self-counts ≡ target.counts = ap (λ s. s.counts) made in
+    let counts : known.borrow-deref_mut.new ≡ poured (scale h) (scale source) 0 from.counts target.counts =
+      sym known.deref_mut.ensures.after ∙ known.pour.ensures.is
+      ∙ ap (λ s. poured s from.layout 0 known.deref.result.now known.deref_mut.result.old) inv.layout_is
+      ∙ ap (λ s. poured (scale h) s 0 known.deref.result.now known.deref_mut.result.old) inv_from.layout_is
+      ∙ ap (λ l. poured (scale h) (scale source) 0 l known.deref_mut.result.old) known.deref.ensures.value
+      ∙ ap (poured (scale h) (scale source) 0 from.counts) (known.deref_mut.ensures.before ∙ held) in
+    let long = poured_length (scale h) (scale source) 0 from.counts target.counts in
+    fits_size self.layout target sound (inv.layout_is ∙ sym (target_scale h source)) (known.deref-4.ensures.value ∙ counts) long
+
+-- The settings are the same with more buckets.
+room_scale : (h source : State) → (measured (with_room_for h source) ≡ λ xs. state h.auto h.low (with_room_for h source).high
+    h.digits xs (least_of (scale h) xs) (greatest_of (scale h) xs))
+room_scale h source = go (fits h (peak source))
+  where
+    go : (test : Bool) → let r = cond test h (grown h source.greatest source.greatest) in
+        measured r ≡ λ xs. state h.auto h.low r.high h.digits xs (least_of (scale h) xs) (greatest_of (scale h) xs)
+    go true = refl
+    go false = refl
+
+pub impl-Histogram-add-invariant_of-self : needs.impl-Histogram-add-invariant_of-self-goal
+impl-Histogram-add-invariant_of-self known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    -- With the buckets that `add` made
+    let target = with_room_for h source in
+    let rooms : (state self.auto_resize self.low known.if-index-len.self-high self.digits known.if-index-len.self-counts self.least self.greatest
+          ≡ with_room_for h source) × Sound (with_room_for h source) × (index (scale h) (peak source) < length (with_room_for h source).counts) =
+      elim known.if-index-len.branch [
+        | inl way ↦
+          let beyond : length self.counts ≤ index (scale h) (peak source) =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ false = grind only (beyond) in
+          let below : peak source ≤ from.greatest = (value_between (scale source) from.greatest).0 in
+          let further = index_mono (scale h) (peak source) from.greatest below in
+          let size : way.bins.result ≡ bins (scale h) from.greatest =
+            way.bins.ensures.value ∙ ap (λ s. bins s from.greatest) inv.layout_is in
+          let more = index_bins (scale h) from.greatest in
+          let counts : known.if-index-len.self-counts
+              ≡ self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0 =
+            way.self-counts-is
+            ∙ longer self.counts way.borrow-resize.new way.bins.result (omega only (size, beyond, further, more))
+                way.resize.ensures.value
+            ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+          let sound = all_sound h inv.sound (peak source) from.greatest below
+            (greatest_small source inv_from.sound) beyond in
+          let long : length (self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0)
+              ≡ bins (scale h) from.greatest = sound.covered in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low from.greatest self.digits l self.least self.greatest) counts
+            , sound
+            , omega only (long, further, more) )
+        | inr way ↦
+          let inside : index (scale h) (peak source) < length self.counts =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ true = grind only (inside) in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low self.high self.digits l self.least self.greatest) way.self-counts-is
+            , inv.sound
+            , inside )
+      ] in
+    let (made, sound, inside) = rooms in
+    let held : known.if-index-len.self-counts ≡ target.counts = ap (λ s. s.counts) made in
+    let counts : known.borrow-deref_mut.new ≡ poured (scale h) (scale source) 0 from.counts target.counts =
+      sym known.deref_mut.ensures.after ∙ known.pour.ensures.is
+      ∙ ap (λ s. poured s from.layout 0 known.deref.result.now known.deref_mut.result.old) inv.layout_is
+      ∙ ap (λ s. poured (scale h) s 0 known.deref.result.now known.deref_mut.result.old) inv_from.layout_is
+      ∙ ap (λ l. poured (scale h) (scale source) 0 l known.deref_mut.result.old) known.deref.ensures.value
+      ∙ ap (poured (scale h) (scale source) 0 from.counts) (known.deref_mut.ensures.before ∙ held) in
+    let long = poured_length (scale h) (scale source) 0 from.counts target.counts in
+    let xs = poured (scale h) (scale source) 0 from.counts target.counts in
+    let least : known.least-least.result ≡ least_of (scale h) xs =
+      known.least-least.ensures.value ∙ ap (λ s. least_of s known.deref-4.result.now) inv.layout_is
+      ∙ ap (least_of (scale h)) (known.deref-4.ensures.value ∙ counts) in
+    let greatest : known.greatest-greatest.result ≡ greatest_of (scale h) xs =
+      known.greatest-greatest.ensures.value ∙ ap (λ s. greatest_of s known.deref-3.result.now) inv.layout_is
+      ∙ ap (greatest_of (scale h)) (known.deref-3.ensures.value ∙ counts) in
+    let same : state self.auto_resize self.low known.if-index-len.self-high self.digits known.borrow-deref_mut.new
+          known.least-least.result known.greatest-greatest.result
+        ≡ state self.auto_resize self.low target.high self.digits xs (least_of (scale h) xs) (greatest_of (scale h) xs) =
+      ap (λ n. state self.auto_resize self.low n self.digits known.borrow-deref_mut.new
+        known.least-least.result known.greatest-greatest.result) (ap (λ s. s.high) made)
+      ∙ ap (λ l. state self.auto_resize self.low target.high self.digits l known.least-least.result known.greatest-greatest.result) counts
+      ∙ ap (λ n. state self.auto_resize self.low target.high self.digits xs n known.greatest-greatest.result) least
+      ∙ ap (λ n. state self.auto_resize self.low target.high self.digits xs (least_of (scale h) xs) n) greatest in
+    record {
+      layout_is = inv.layout_is;
+      total_is = known.sum-total.ensures.value ∙ ap (λ l. saturated (sum l)) known.deref-2.ensures.value;
+      sound = subst Sound (sym same)
+        (subst (λ f. Sound (f xs)) (room_scale h source) (measured_sound target sound xs long));
+    }
+
+accepts_way : (h source : State) → (fits h (peak source) ≡ true) ⊎ (h.auto ≡ true) → accepts h (peak source) ≡ true
+accepts_way h source way = elim way [ inl is ↦ rw is refl | inr is ↦ rw is (either (fits h (peak source))) ]
+  where
+    either : (b : Bool) → (b || true) ≡ true
+    either true = refl
+    either false = refl
+
+pub impl-Histogram-add-returns-clause-new : needs.impl-Histogram-add-returns-clause-new-goal
+impl-Histogram-add-returns-clause-new known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    -- With the buckets that `add` made
+    let target = with_room_for h source in
+    let rooms : (state self.auto_resize self.low known.if-index-len.self-high self.digits known.if-index-len.self-counts self.least self.greatest
+          ≡ with_room_for h source) × Sound (with_room_for h source) × (index (scale h) (peak source) < length (with_room_for h source).counts) =
+      elim known.if-index-len.branch [
+        | inl way ↦
+          let beyond : length self.counts ≤ index (scale h) (peak source) =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ false = grind only (beyond) in
+          let below : peak source ≤ from.greatest = (value_between (scale source) from.greatest).0 in
+          let further = index_mono (scale h) (peak source) from.greatest below in
+          let size : way.bins.result ≡ bins (scale h) from.greatest =
+            way.bins.ensures.value ∙ ap (λ s. bins s from.greatest) inv.layout_is in
+          let more = index_bins (scale h) from.greatest in
+          let counts : known.if-index-len.self-counts
+              ≡ self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0 =
+            way.self-counts-is
+            ∙ longer self.counts way.borrow-resize.new way.bins.result (omega only (size, beyond, further, more))
+                way.resize.ensures.value
+            ∙ ap (λ n. self.counts ++ replicate (n - length self.counts) 0) size in
+          let sound = all_sound h inv.sound (peak source) from.greatest below
+            (greatest_small source inv_from.sound) beyond in
+          let long : length (self.counts ++ replicate (bins (scale h) from.greatest - length self.counts) 0)
+              ≡ bins (scale h) from.greatest = sound.covered in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low from.greatest self.digits l self.least self.greatest) counts
+            , sound
+            , omega only (long, further, more) )
+        | inr way ↦
+          let inside : index (scale h) (peak source) < length self.counts =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in
+          let test : fits h (peak source) ≡ true = grind only (inside) in
+          rw test
+            ( ap (λ n. state self.auto_resize self.low n self.digits known.if-index-len.self-counts self.least self.greatest)
+                way.self-high-is
+              ∙ ap (λ l. state self.auto_resize self.low self.high self.digits l self.least self.greatest) way.self-counts-is
+            , inv.sound
+            , inside )
+      ] in
+    let (made, sound, inside) = rooms in
+    let held : known.if-index-len.self-counts ≡ target.counts = ap (λ s. s.counts) made in
+    let counts : known.borrow-deref_mut.new ≡ poured (scale h) (scale source) 0 from.counts target.counts =
+      sym known.deref_mut.ensures.after ∙ known.pour.ensures.is
+      ∙ ap (λ s. poured s from.layout 0 known.deref.result.now known.deref_mut.result.old) inv.layout_is
+      ∙ ap (λ s. poured (scale h) s 0 known.deref.result.now known.deref_mut.result.old) inv_from.layout_is
+      ∙ ap (λ l. poured (scale h) (scale source) 0 l known.deref_mut.result.old) known.deref.ensures.value
+      ∙ ap (poured (scale h) (scale source) 0 from.counts) (known.deref_mut.ensures.before ∙ held) in
+    let long = poured_length (scale h) (scale source) 0 from.counts target.counts in
+    let xs = poured (scale h) (scale source) 0 from.counts target.counts in
+    let least : known.least-least.result ≡ least_of (scale h) xs =
+      known.least-least.ensures.value ∙ ap (λ s. least_of s known.deref-4.result.now) inv.layout_is
+      ∙ ap (least_of (scale h)) (known.deref-4.ensures.value ∙ counts) in
+    let greatest : known.greatest-greatest.result ≡ greatest_of (scale h) xs =
+      known.greatest-greatest.ensures.value ∙ ap (λ s. greatest_of s known.deref-3.result.now) inv.layout_is
+      ∙ ap (greatest_of (scale h)) (known.deref-3.ensures.value ∙ counts) in
+    let same : state self.auto_resize self.low known.if-index-len.self-high self.digits known.borrow-deref_mut.new
+          known.least-least.result known.greatest-greatest.result
+        ≡ state self.auto_resize self.low target.high self.digits xs (least_of (scale h) xs) (greatest_of (scale h) xs) =
+      ap (λ n. state self.auto_resize self.low n self.digits known.borrow-deref_mut.new
+        known.least-least.result known.greatest-greatest.result) (ap (λ s. s.high) made)
+      ∙ ap (λ l. state self.auto_resize self.low target.high self.digits l known.least-least.result known.greatest-greatest.result) counts
+      ∙ ap (λ n. state self.auto_resize self.low target.high self.digits xs n known.greatest-greatest.result) least
+      ∙ ap (λ n. state self.auto_resize self.low target.high self.digits xs (least_of (scale h) xs) n) greatest in
+    let some_there : eqb (total source) 0 ≡ false =
+      grind only (known.if-total-eq0.is, inv_from.total_is) in
+    let taken : accepts h (peak source) ≡ true = accepts_way h source (
+      elim known.if-index-len.branch [
+        | inl way ↦ inr way.if-not-auto_resize.is
+        | inr way ↦
+          inl (let less : index (scale h) (peak source) < length self.counts =
+            omega only (at, way.if-index-len.is, known.len.ensures.value) in grind only (less))
+      ]) in
+    known.end-self ∙ same ∙ sym (ap (λ f. f xs) (room_scale h source))
+    ∙ (rw (self.is, from.is, some_there, taken) refl)
+
+pub impl-Histogram-subtract-drain-requires : needs.impl-Histogram-subtract-drain-requires-goal
+impl-Histogram-subtract-drain-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    let inside : index (scale h) (peak source) < length self.counts =
+      omega only (at, known.if-index-len.is, known.len.ensures.value) in
+    let start : known.deref_mut.result.old ≡ self.counts = known.deref_mut.ensures.before
+      ∙ all_equal {R = Equal} (λ _ _ e. e) self.counts known.clone-left.result known.clone-left.ensures.value in
+    rw (inv.layout_is, inv_from.layout_is, known.deref.ensures.value, start)
+      (reaches (scale h) source inv_from.sound (length self.counts) inside)
+
+pub impl-Histogram-subtract-greatest-greatest-requires : needs.impl-Histogram-subtract-greatest-greatest-requires-goal
+impl-Histogram-subtract-greatest-greatest-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    let inside : index (scale h) (peak source) < length self.counts =
+      omega only (at, known.if-index-len.is, known.len.ensures.value) in
+    let start : known.deref_mut.result.old ≡ self.counts = known.deref_mut.ensures.before
+      ∙ all_equal {R = Equal} (λ _ _ e. e) self.counts known.clone-left.result known.clone-left.ensures.value in
+    let long : length known.borrow-deref_mut.new ≡ length self.counts =
+      ap length (sym known.deref_mut.ensures.after) ∙ known.drain.ensures.long ∙ ap length start in
+    fits_size self.layout h inv.sound inv.layout_is known.deref-3.ensures.value long
+
+pub impl-Histogram-subtract-least-least-requires-clause-small : needs.impl-Histogram-subtract-least-least-requires-clause-small-goal
+impl-Histogram-subtract-least-least-requires-clause-small known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    let inside : index (scale h) (peak source) < length self.counts =
+      omega only (at, known.if-index-len.is, known.len.ensures.value) in
+    let start : known.deref_mut.result.old ≡ self.counts = known.deref_mut.ensures.before
+      ∙ all_equal {R = Equal} (λ _ _ e. e) self.counts known.clone-left.result known.clone-left.ensures.value in
+    let long : length known.borrow-deref_mut.new ≡ length self.counts =
+      ap length (sym known.deref_mut.ensures.after) ∙ known.drain.ensures.long ∙ ap length start in
+    fits_size self.layout h inv.sound inv.layout_is known.deref-4.ensures.value long
+
+pub impl-Histogram-subtract-invariant_of-self : needs.impl-Histogram-subtract-invariant_of-self-goal
+impl-Histogram-subtract-invariant_of-self known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let from = known.fields_of-other in
+    let source = state from.auto_resize from.low from.high from.digits from.counts from.least from.greatest in
+    let inv_from = known.invariant_of-other in
+    let peak_is : known.lowest-peak.result ≡ peak source =
+      known.lowest-peak.ensures.is ∙ ap (λ s. lowest s from.greatest) inv_from.layout_is in
+    let at : known.index.result ≡ index (scale h) (peak source) =
+      known.index.ensures.value ∙ ap (λ s. index s known.lowest-peak.result) inv.layout_is
+      ∙ ap (index (scale h)) peak_is in
+    let inside : index (scale h) (peak source) < length self.counts =
+      omega only (at, known.if-index-len.is, known.len.ensures.value) in
+    let start : known.deref_mut.result.old ≡ self.counts = known.deref_mut.ensures.before
+      ∙ all_equal {R = Equal} (λ _ _ e. e) self.counts known.clone-left.result known.clone-left.ensures.value in
+    let long : length known.borrow-deref_mut.new ≡ length self.counts =
+      ap length (sym known.deref_mut.ensures.after) ∙ known.drain.ensures.long ∙ ap length start in
+    let xs = known.borrow-deref_mut.new in
+    let least : known.least-least.result ≡ least_of (scale h) xs =
+      known.least-least.ensures.value ∙ ap (λ s. least_of s known.deref-4.result.now) inv.layout_is
+      ∙ ap (least_of (scale h)) known.deref-4.ensures.value in
+    let greatest : known.greatest-greatest.result ≡ greatest_of (scale h) xs =
+      known.greatest-greatest.ensures.value ∙ ap (λ s. greatest_of s known.deref-3.result.now) inv.layout_is
+      ∙ ap (greatest_of (scale h)) known.deref-3.ensures.value in
+    let same : state self.auto_resize self.low self.high self.digits xs known.least-least.result known.greatest-greatest.result
+        ≡ measured h xs =
+      ap (λ n. state self.auto_resize self.low self.high self.digits xs n known.greatest-greatest.result) least
+      ∙ ap (λ n. state self.auto_resize self.low self.high self.digits xs (least_of (scale h) xs) n) greatest in
+    record {
+      layout_is = inv.layout_is;
+      total_is = known.sum-total.ensures.value ∙ ap (λ l. saturated (sum l)) known.deref-2.ensures.value;
+      sound = subst Sound (sym same) (measured_sound h inv.sound xs long);
+    }
+
+-- ---- `record_n_correct`
+
+accepts_of : (h : State) (v : ℕ) → record_result h v ≡ Ok tt → accepts h v ≡ true
+accepts_of h v = go (accepts h v)
+  where
+    go : (test : Bool) → cond {A = Result (Unit {0}) errors-RecordError} test (Ok tt) (Err ValueOutOfRangeResizeDisabled) ≡ Ok tt
+        → test ≡ true
+    go true _ = refl
+    go false clash = absurd (cc only (clash))
+
+refuses_of : (h : State) (v : ℕ) (e : errors-RecordError) → record_result h v ≡ Err e → accepts h v ≡ false
+refuses_of h v e = go (accepts h v)
+  where
+    go : (test : Bool) → cond {A = Result (Unit {0}) errors-RecordError} test (Ok tt) (Err ValueOutOfRangeResizeDisabled) ≡ Err e
+        → test ≡ false
+    go true clash = absurd (cc only (clash))
+    go false _ = refl
+
+pub impl-Histogram-record_n_correct-returns-in_err-record_n-clause-new :
+    needs.impl-Histogram-record_n_correct-returns-in_err-record_n-clause-new-goal
+impl-Histogram-record_n_correct-returns-in_err-record_n-clause-new known =
+    let no_room = refuses_of known.args.self.old known.args.value known.in_err-record_n.field-0
+      (sym known.record_n.ensures.result ∙ known.in_err-record_n.is) in
+    known.end-self ∙ known.record_n.ensures.new ∙ (rw no_room refl)
+
+pub impl-Histogram-record_n_correct-returns-in_err-record_n-clause-result :
+    needs.impl-Histogram-record_n_correct-returns-in_err-record_n-clause-result-goal
+impl-Histogram-record_n_correct-returns-in_err-record_n-clause-result known =
+    sym (sym known.record_n.ensures.result ∙ known.in_err-record_n.is)
+
+pub impl-Histogram-record_n_correct-returns-then-interval-eq0-clause-new :
+    needs.impl-Histogram-record_n_correct-returns-then-interval-eq0-clause-new-goal
+impl-Histogram-record_n_correct-returns-then-interval-eq0-clause-new known =
+    let room = accepts_of known.args.self.old known.args.value (sym known.record_n.ensures.result ∙ known.in_ok-record_n.is) in
+    let none_more : known.args.value / known.args.interval - 1 ≡ 0 =
+      ap (λ n. known.args.value / n - 1) known.if-interval-eq0.is ∙ omega only (div-zero known.args.value) in
+    known.end-self ∙ known.record_n.ensures.new ∙ (rw (room, none_more) refl)
+
+pub impl-Histogram-record_n_correct-returns-then-interval-eq0-clause-result :
+    needs.impl-Histogram-record_n_correct-returns-then-interval-eq0-clause-result-goal
+impl-Histogram-record_n_correct-returns-then-interval-eq0-clause-result known =
+    sym (sym known.record_n.ensures.result ∙ known.in_ok-record_n.is)
+
+pub impl-Histogram-record_n_correct-record_at-requires : needs.impl-Histogram-record_n_correct-record_at-requires-goal
+impl-Histogram-record_n_correct-record_at-requires known =
+    let self = known.fields_of-self in
+    let old = known.args.self.old in
+    let v = known.args.value in
+    let n = known.args.count in
+    let start = recorded (with_room old v) v n in
+    let is : known.loop-j.self ≡ filled start v n known.args.interval (known.loop-j.j - 1) = known.loop-j.invariant.1 in
+    let (long, same) = filled_keeps start v n known.args.interval (known.loop-j.j - 1) in
+    let (long_too, same_too) = recorded_keeps (with_room old v) v n in
+    let (inside, scale_is) = room_index old v in
+    let all : scale known.loop-j.self ≡ scale old = ap scale is ∙ same ∙ same_too ∙ scale_is in
+    let size : length known.loop-j.self.counts ≡ length (with_room old v).counts =
+      ap (λ s. length s.counts) is ∙ long ∙ long_too in
+    let at : known.index.result ≡ index (scale known.loop-j.self) known.earlier.result =
+      known.index.ensures.value
+      ∙ ap (λ s. index s known.earlier.result) (known.invariant_of-self.layout_is ∙ ap scale (sym self.is)) in
+    let less = index_mono (scale old) known.earlier.result v (omega only (known.earlier.is)) in
+    (at, omega only (at, ap (λ s. index s known.earlier.result) all, less, inside, size))
+
+-- ---- What it tells
+
+pub impl-Histogram-value_at_quantile-first-requires : needs.impl-Histogram-value_at_quantile-first-requires-goal
+impl-Histogram-value_at_quantile-first-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let inside : known.position-i.result < length self.counts =
+      omega only (known.position-i.ensures.inside, ap length known.deref.ensures.value) in
+    rw inv.layout_is ((bucket_fits h inv.sound known.position-i.result inside).0)
+
+pub impl-Histogram-value_at_quantile-last-requires : needs.impl-Histogram-value_at_quantile-last-requires-goal
+impl-Histogram-value_at_quantile-last-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let inside : known.position-i.result < length self.counts =
+      omega only (known.position-i.ensures.inside, ap length known.deref.ensures.value) in
+    rw inv.layout_is ((bucket_fits h inv.sound known.position-i.result inside).1)
+
+pub impl-Histogram-middle-first-requires : needs.impl-Histogram-middle-first-requires-goal
+impl-Histogram-middle-first-requires known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let inside : known.args.i < length self.counts = omega only (known.requires, ap (λ s. length s.counts) self.is) in
+    rw inv.layout_is ((bucket_fits h inv.sound known.args.i inside).0)
+
+-- If the total isn't full, then it is the sum.
+exact_total : (total : ℕ) (xs : List ℕ) → total ≡ saturated (sum xs) → not (eqb total top) ≡ true → sum xs ≡ total
+exact_total total xs is test =
+    let cases : (sum xs < top) ⊎ (top ≤ sum xs) = omega only in
+    elim cases [
+      | inl less ↦ omega only (is, less)
+      | inr more ↦
+        let full : total ≡ top = omega only (is, more) in
+        absurd (grind only (test, full))
+    ]
+
+pub impl-Histogram-count_at-returns : needs.impl-Histogram-count_at-returns-goal
+impl-Histogram-count_at-returns known =
+    let self = known.fields_of-self in
+    let found = element known.deref.result.now known.index_or_last.result known.element-value.is in
+    sym found ∙ ap (λ l. get_or l known.index_or_last.result 0) known.deref.ensures.value
+    ∙ ap (λ s. get_or s.counts known.index_or_last.result 0) (sym self.is)
+    ∙ ap (λ i. get_or known.args.self.now.counts i 0) known.index_or_last.ensures.is
+
+pub impl-Histogram-count_between-overflow_add-end : needs.impl-Histogram-count_between-overflow_add-end-goal
+impl-Histogram-count_between-overflow_add-end known =
+    omega only (known.index_or_last.ensures.small, known.wide_words.address_space)
+
+pub impl-Histogram-count_between-sum-requires : needs.impl-Histogram-count_between-sum-requires-goal
+impl-Histogram-count_between-sum-requires known exact =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let all = exact_total self.total self.counts inv.total_is exact in
+    let part : known.index.result.now ≡ drop known.index_or_last-start.result (take known.end.result self.counts) =
+      known.index.ensures.value
+      ∙ ap (λ l. drop known.index_or_last-start.result (take known.end.result l)) known.deref.ensures.value in
+    omega only (all, ap sum part, sum_from (take known.end.result self.counts) known.index_or_last-start.result,
+      sum-split known.end.result self.counts, known.ranges-fields_of-self.self-total)
+
+pub impl-Histogram-count_between-returns : needs.impl-Histogram-count_between-returns-goal
+impl-Histogram-count_between-returns known =
+    let self = known.fields_of-self in
+    let start = known.index_or_last-start.result in
+    let end = known.end.result in
+    let part : known.index.result.now ≡ take (end - start) (drop start known.args.self.now.counts) =
+      known.index.ensures.value
+      ∙ ap (λ l. drop start (take end l)) (known.deref.ensures.value ∙ ap (λ s. s.counts) (sym self.is))
+      ∙ drop-take start end known.args.self.now.counts in
+    known.sum.ensures.value ∙ ap (λ l. saturated (sum l)) part
+    ∙ (rw (known.end.is, known.index_or_last.ensures.is, known.index_or_last-start.ensures.is) refl)
+
+pub impl-Histogram-quantile_below-sum-part-requires : needs.impl-Histogram-quantile_below-sum-part-requires-goal
+impl-Histogram-quantile_below-sum-part-requires known exact =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let all = exact_total self.total self.counts inv.total_is (sym known.exact.is ∙ exact) in
+    let part : known.index.result.now ≡ take known.end.result self.counts =
+      known.index.ensures.value ∙ ap (take known.end.result) known.deref.ensures.value in
+    omega only (all, ap sum part, sum-split known.end.result self.counts, known.ranges-fields_of-self.self-total)
+
+rest_of : (xs rest base : List ℕ) (n total : ℕ) → rest ≡ drop n base → base ≡ xs → sum xs ≡ total
+    → sum (take n xs) + sum rest ≡ total
+rest_of xs rest base n total is same all =
+    omega only (ap sum (is ∙ ap (drop n) same), sum-split n xs, all)
+
+pub impl-Histogram-quantile_below-sum-requires : needs.impl-Histogram-quantile_below-sum-requires-goal
+impl-Histogram-quantile_below-sum-requires known exact =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let all = exact_total self.total self.counts inv.total_is (sym known.exact.is ∙ exact) in
+    omega only (rest_of self.counts known.index-else-end-len.result.now known.deref-else-end-len.result.now
+      known.end.result self.total known.index-else-end-len.ensures.value known.deref-else-end-len.ensures.value all,
+      known.ranges-fields_of-self.self-total)
+
+pub impl-Histogram-quantile_below-overflow_sub-part : needs.impl-Histogram-quantile_below-overflow_sub-part-goal
+impl-Histogram-quantile_below-overflow_sub-part known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let all = exact_total self.total self.counts inv.total_is (sym known.exact.is ∙ known.if-not-exact.is) in
+    omega only (rest_of self.counts known.index-else-end-len.result.now known.deref-else-end-len.result.now
+      known.end.result self.total known.index-else-end-len.ensures.value known.deref-else-end-len.ensures.value all,
+      known.sum.ensures.value)
+
+pub impl-Histogram-quantile_below-returns : needs.impl-Histogram-quantile_below-returns-goal
+impl-Histogram-quantile_below-returns known =
+    let self = known.fields_of-self in
+    let h = state self.auto_resize self.low self.high self.digits self.counts self.least self.greatest in
+    let inv = known.invariant_of-self in
+    let end = known.end.result in
+    let part : known.after-if-not-exact.part ≡ saturated (sum (take end self.counts)) =
+      elim known.after-if-not-exact.branch [
+        | inl way ↦
+          way.part-is ∙ way.sum-part.ensures.value
+          ∙ ap (λ l. saturated (sum l)) (way.index.ensures.value ∙ ap (take known.end.result) way.deref.ensures.value)
+        | inr way ↦
+          let all = exact_total self.total self.counts inv.total_is (sym known.exact.is ∙ way.if-not-exact.is) in
+          let whole = rest_of self.counts way.index-else-end-len.result.now way.deref-else-end-len.result.now
+            known.end.result self.total way.index-else-end-len.ensures.value way.deref-else-end-len.ensures.value all in
+          omega only (way.part-is, way.part.is, way.sum.ensures.value, whole, known.ranges-fields_of-self.self-total)
+      ] in
+    let end_is : end ≡ index_or_last h known.args.value + 1 =
+      known.end.is ∙ ap (λ n. n + 1) (known.index_or_last.ensures.is ∙ ap (λ s. index_or_last s known.args.value) self.is) in
+    let used : eqb (total h) 0 ≡ false = grind only (known.if-total-eq0.is, inv.total_is) in
+    known.share.ensures.value
+    ∙ ap (λ n. share n self.total) (part ∙ ap (λ n. saturated (sum (take n self.counts))) end_is)
+    ∙ ap (share (count_up_to h known.args.value)) inv.total_is
+    ∙ (rw (self.is, used) refl)

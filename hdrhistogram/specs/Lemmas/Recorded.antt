@@ -1,0 +1,362 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a histogram tells of the values that were recorded in it, without a word of buckets where that is possible.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Answers use value_at_quantile
+from Rattle.hdrhistogram.specs.Counts use Reaches, last_used, position, poured, put, saturated, sum, top
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.hdrhistogram.specs.Floats use float, is_zero, rank
+from Rattle.hdrhistogram.specs.Scales use Scale, first, highest, index, last, lowest
+from Rattle.hdrhistogram.specs.States use
+    Exact, Sound, State, accepts, accepts_all, added, after_record, bins, empty, fits, grown, measured, noted, peak, recorded, scale, total, with_room,
+    with_room_for
+from Rattle.hdrhistogram.specs.Lemmas.Counts use
+    at_most_sum, position_is, poured_length, put_length, put_some, sum-split
+from Rattle.hdrhistogram.specs.Lemmas.Scales use
+    first_mono, first_rises, highest_is, index_first, index_in, index_mono, lowest_is
+from Rattle.hdrhistogram.specs.Lemmas.States use index_bins, last_ends, reaches, room_index, value_between
+from RattleIeee.Arithmetic use mul, to_whole, toward_positive
+from RattleIeee.Compare use le
+from RattleIeee.Float use Float, binary64
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, get_or, length, length-append, length-replicate, replicate, set, take, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- How many of some values are below x.
+abbrev pub below : ℕ → List ℕ → ℕ
+below _ [] = 0
+below x (v ∷ rest) = cond (ltb v x) 1 0 + below x rest
+
+pub below_all : (x : ℕ) (vs : List ℕ) → below x vs ≤ length vs
+below_all x [] = omega only
+below_all x (v ∷ vs) =
+    let cases : (v < x) ⊎ (x ≤ v) = omega only in
+    elim cases [
+      | inl lt ↦ let test : ltb v x ≡ true = grind only (lt) in rw test (omega only (below_all x vs))
+      | inr ge ↦ let test : ltb v x ≡ false = grind only (ge) in rw test (omega only (below_all x vs))
+    ]
+
+pub below_mono : (x y : ℕ) (vs : List ℕ) → x ≤ y → below x vs ≤ below y vs
+below_mono x y [] le = omega only
+below_mono x y (v ∷ vs) le = omega only (one (ltb v x) (ltb v y) (λ is. grind only (is, le)), below_mono x y vs le)
+  where
+    one : (a b : Bool) → (a ≡ true → b ≡ true) → cond a 1 0 ≤ cond b 1 0
+    one true true _ = omega only
+    one false b _ = omega only
+    one true false so = absurd (let clash : false ≡ true = so refl in cc only (clash))
+
+-- The histogram holds these values: up to any border between two buckets, it has as many counts as there are values.
+pub record Holds (h : State) (vs : List ℕ) : Type 0 where
+  pub upto : (n : ℕ) → sum (take n h.counts) ≡ below (first (scale h) n) vs
+  pub all : sum h.counts ≡ length vs
+  pub few : length vs ≤ top
+
+-- ---- Sums up to a bucket
+
+sum_take-set : (xs : List ℕ) (i m n : ℕ) → i < length xs
+    → sum (take n (set xs i m)) + cond (ltb i n) (get_or xs i 0) 0 ≡ sum (take n xs) + cond (ltb i n) m 0
+sum_take-set [] i m n inside = absurd (omega only (inside))
+sum_take-set (x ∷ xs) i m zero inside = let test : ltb i 0 ≡ false = grind only in rw test refl
+sum_take-set (x ∷ xs) zero m (suc n) inside =
+    let test : ltb 0 (suc n) ≡ true = grind only in rw test (omega only)
+sum_take-set (x ∷ xs) (suc i) m (suc n) inside =
+    let test : ltb (suc i) (suc n) ≡ ltb i n = grind only in
+    rw test (omega only (sum_take-set xs i m n (omega only (inside))))
+
+sum_take-put : (xs : List ℕ) (i m n : ℕ) → (0 < m → i < length xs) → get_or xs i 0 + m ≤ top
+    → sum (take n (put xs i m)) ≡ sum (take n xs) + cond (ltb i n) m 0
+sum_take-put xs i zero n inside small = grind only
+sum_take-put xs i (suc m) n inside small =
+    let same : saturated (get_or xs i 0 + suc m) ≡ get_or xs i 0 + suc m = omega only (small) in
+    let step = sum_take-set xs i (get_or xs i 0 + suc m) n (inside (omega only)) in
+    let cases : (i < n) ⊎ (n ≤ i) = omega only in
+    ap (λ l. sum (take n l)) (put_some xs i m ∙ ap (set xs i) same)
+    ∙ elim cases [
+      | inl lt ↦ let test : ltb i n ≡ true = grind only (lt) in rw test (omega only (rw test at step))
+      | inr ge ↦ let test : ltb i n ≡ false = grind only (ge) in rw test (omega only (rw test at step))
+    ]
+
+nothing : (n : ℕ) → sum (take n []) ≡ 0
+nothing zero = refl
+nothing (suc n) = refl
+
+sum_take-zeros : (more n : ℕ) → sum (take n (replicate more 0)) ≡ 0
+unfolding replicate
+sum_take-zeros more zero = refl
+sum_take-zeros zero (suc n) = refl
+sum_take-zeros (suc more) (suc n) = omega only (sum_take-zeros more n)
+
+sum_take-padded : (xs : List ℕ) (more n : ℕ) → sum (take n (xs ++ replicate more 0)) ≡ sum (take n xs)
+sum_take-padded xs more zero = refl
+sum_take-padded [] more (suc n) = sum_take-zeros more (suc n)
+sum_take-padded (x ∷ xs) more (suc n) = ap (λ rest. x + rest) (sum_take-padded xs more n)
+
+sum_take-all : (xs : List ℕ) → sum (take (length xs) xs) ≡ sum xs
+sum_take-all [] = refl
+sum_take-all (x ∷ xs) = ap (λ rest. x + rest) (sum_take-all xs)
+
+sum_put : (xs : List ℕ) (i m : ℕ) → (0 < m → i < length xs) → get_or xs i 0 + m ≤ top → sum (put xs i m) ≡ sum xs + m
+sum_put xs i zero inside small = omega only
+sum_put xs i (suc m) inside small =
+    let test : ltb i (length xs) ≡ true = grind only (inside (omega only)) in
+    let step = sum_take-put xs i (suc m) (length xs) inside small in
+    sym (sum_take-all (put xs i (suc m)))
+    ∙ ap (λ n. sum (take n (put xs i (suc m)))) (put_length xs i (suc m))
+    ∙ step ∙ ap (λ b. sum (take (length xs) xs) + cond b (suc m) 0) test
+    ∙ ap (λ s. s + suc m) (sum_take-all xs)
+
+-- A value is below the start of bucket n if its bucket is an earlier one.
+before : (c : Scale) (v n : ℕ) → ltb v (first c n) ≡ ltb (index c v) n
+before c v n =
+    let place = index_in c v in
+    let cases : (index c v < n) ⊎ (n ≤ index c v) = omega only in
+    elim cases [
+      | inl lt ↦
+        let end = first_mono c (suc (index c v)) n lt in
+        let less : v < first c n = omega only (end, place) in
+        grind only (less, lt)
+      | inr ge ↦
+        let start = first_mono c n (index c v) ge in
+        let more : first c n ≤ v = omega only (start, place) in
+        grind only (more, ge)
+    ]
+
+-- ---- Recording
+
+pub empty_holds : (low high digits : ℕ) → Holds (empty low high digits) []
+empty_holds low high digits =
+    let count = bins (scale (empty low high digits)) high in
+    record {
+      upto = λ n. sum_take-padded [] count n ∙ nothing n;
+      all = sym (sum_take-all (replicate count 0)) ∙ sum_take-padded [] count (length (replicate count 0)) ∙ nothing (length (replicate count 0));
+      few = omega only;
+    }
+
+record_holds : (h : State) (vs : List ℕ) (v : ℕ) → Holds h vs → index (scale h) v < length h.counts → length vs < top
+    → Holds (recorded h v 1) (v ∷ vs)
+record_holds h vs v holds inside few =
+    let i = index (scale h) v in
+    let room : get_or h.counts i 0 + 1 ≤ top = omega only (at_most_sum h.counts i, holds.all, few) in
+    record {
+      upto = λ n.
+        sum_take-put h.counts i 1 n (λ _. inside) room
+        ∙ (rw (before (scale h) v n) (omega only (holds.upto n)));
+      all = sum_put h.counts i 1 (λ _. inside) room ∙ omega only (holds.all);
+      few = omega only (few);
+    }
+
+grown_holds : (h : State) (vs : List ℕ) (v high : ℕ) → Holds h vs → Holds (grown h v high) vs
+grown_holds h vs v high holds =
+    let more = bins (scale h) v - length h.counts in
+    let xs = h.counts ++ replicate more 0 in
+    let end = length xs in
+    record {
+      upto = λ n. sum_take-padded h.counts more n ∙ holds.upto n;
+      all = sym (sum_take-all xs) ∙ sum_take-padded h.counts more end ∙ past h.counts more ∙ holds.all;
+      few = holds.few;
+    }
+  where
+    past : (xs : List ℕ) (more : ℕ) → sum (take (length (xs ++ replicate more 0)) xs) ≡ sum xs
+    past [] more = nothing (length ([] ++ replicate more 0))
+    past (x ∷ xs) more = ap (λ rest. x + rest) (past xs more)
+
+-- `record`, also if the histogram has to grow for it
+pub after_record_holds : (h : State) (vs : List ℕ) (v : ℕ) → Holds h vs → accepts h v ≡ true → length vs < top
+    → Holds (after_record h v 1) (v ∷ vs)
+after_record_holds h vs v holds accepted few =
+    let room = room_index h v in
+    subst (λ b. Holds (cond b (recorded (with_room h v) v 1) h) (v ∷ vs)) (sym accepted)
+      (record_holds (with_room h v) vs v (roomy (fits h v)) (subst (λ c. index c v < length (with_room h v).counts) (sym room.1) room.0) few)
+  where
+    roomy : (b : Bool) → Holds (cond b h (grown h v (last (scale h) (bins (scale h) v - 1)))) vs
+    roomy true = holds
+    roomy false = grown_holds h vs v (last (scale h) (bins (scale h) v - 1)) holds
+
+pub settings_kept : (h : State) (v n : ℕ)
+    → let new = after_record h v n in (new.auto ≡ h.auto) × (new.low ≡ h.low) × (new.digits ≡ h.digits)
+settings_kept h v n = go (accepts h v) (fits h v) (eqb n 0)
+  where
+    go : (a b c : Bool)
+        → let room = cond b h (grown h v (last (scale h) (bins (scale h) v - 1))) in
+          let new = cond a (cond c room (noted room v n)) h in
+          (new.auto ≡ h.auto) × (new.low ≡ h.low) × (new.digits ≡ h.digits)
+    go true true true = (refl, refl, refl)
+    go true true false = (refl, refl, refl)
+    go true false true = (refl, refl, refl)
+    go true false false = (refl, refl, refl)
+    go false b c = (refl, refl, refl)
+
+-- ---- Reading
+
+-- `count_at`: as many as there are values from the lowest to the highest one of the bucket.
+pub count_law : (h : State) (vs : List ℕ) (i : ℕ) → Holds h vs
+    → get_or h.counts i 0 + below (first (scale h) i) vs ≡ below (last (scale h) i + 1) vs
+count_law h vs i holds =
+    let c = scale h in
+    let next : suc i ≡ i + 1 = omega only in
+    let end : first c (suc i) ≡ last c i + 1 = omega only (ap (first c) next, first_rises c i) in
+    omega only (holds.upto i, holds.upto (suc i), one_more_count h.counts i, ap (λ x. below x vs) end)
+  where
+    one_more_count : (xs : List ℕ) (i : ℕ) → sum (take (suc i) xs) ≡ get_or xs i 0 + sum (take i xs)
+    one_more_count [] i = omega only (nothing i)
+    one_more_count (x ∷ xs) zero = refl
+    one_more_count (x ∷ xs) (suc i) = omega only (one_more_count xs i)
+
+pub rank_bounds : (q : Float) (n : ℕ) → 0 < n → (0 < rank q n) × (rank q n ≤ n)
+rank_bounds q n more = go (le (float 1) q) (float_as_unsigned 64 (to_whole toward_positive binary64 (mul binary64 q (float n))))
+  where
+    go : (b : Bool) (k : ℕ) → (0 < cond b n (min n (max 1 k))) × (cond b n (min n (max 1 k)) ≤ n)
+    go true k = (more, omega only)
+    go false k = (omega only (more), omega only)
+
+value_of : (h : State) (q : Float) → 0 < total h
+    → value_at_quantile h q
+      ≡ cond (is_zero q) (first (scale h) (position (rank q (total h)) h.counts)) (last (scale h) (position (rank q (total h)) h.counts))
+value_of h q more = let test : eqb (total h) 0 ≡ false = grind only (more) in rw test refl
+
+ends_of : (c : Scale) (i : ℕ) (b : Bool) → index c (cond b (first c i) (last c i)) ≡ i
+ends_of c i true = index_first c i
+ends_of c i false = (last_ends c i).1
+
+-- What the value at a quantile means. With k its rank, fewer than k of the values are below the bucket of the answer,
+-- and at least k are up to its end: the k`th value in order is equivalent to the answer.
+pub quantile_law : (h : State) (vs : List ℕ) (q : Float) → Holds h vs → 0 < length vs
+    → let c = scale h in
+      let k = rank q (length vs) in
+      let v = value_at_quantile h q in
+      (below (lowest c v) vs < k) × (k ≤ below (highest c v + 1) vs)
+quantile_law h vs q holds more =
+    let c = scale h in
+    let whole : total h ≡ length vs = omega only (holds.all, holds.few) in
+    let i = position (rank q (length vs)) h.counts in
+    let v = value_at_quantile h q in
+    let place : index c v ≡ i =
+      ap (index c) (value_of h q (omega only (whole, more)))
+      ∙ ap (λ n. let i = position (rank q n) h.counts in index c (cond (is_zero q) (first c i) (last c i))) whole
+      ∙ ends_of c i (is_zero q) in
+    let bounds = rank_bounds q (length vs) more in
+    let found = position_is (rank q (length vs)) h.counts bounds.0 (omega only (bounds.1, holds.all)) in
+    let low : lowest c v ≡ first c i = lowest_is c v ∙ ap (first c) place in
+    let next : suc i ≡ i + 1 = omega only in
+    let high : first c (suc i) ≡ highest c v + 1 =
+      omega only (highest_is c v, ap (last c) place, ap (first c) next, first_rises c i) in
+    let under : below (lowest c v) vs ≡ sum (take i h.counts) = ap (λ x. below x vs) low ∙ sym (holds.upto i) in
+    let upto : below (highest c v + 1) vs ≡ sum (take (suc i) h.counts) =
+      ap (λ x. below x vs) (sym high) ∙ sym (holds.upto (suc i)) in
+    (omega only (under, found.0), omega only (upto, found.1))
+
+-- ---- Adding the values of another histogram with the same scale
+
+poured_sum : (c : Scale) (source xs : List ℕ) (j n : ℕ) → ((i : ℕ) → 0 < get_or source i 0 → j + i < length xs)
+    → sum xs + sum source ≤ top
+    → sum (take n (poured c c j source xs)) ≡ sum (take n xs) + sum (take (n - j) source)
+poured_sum c [] xs j n inside room = omega only (nothing (n - j))
+poured_sum c (m ∷ rest) xs j n inside room =
+    let at = index_first c j in
+    let here : 0 < m → j < length xs = λ more. omega only (inside 0 more) in
+    let small : get_or xs j 0 + m ≤ top = omega only (at_most_sum xs j, room) in
+    let after : (i : ℕ) → 0 < get_or rest i 0 → suc j + i < length (put xs j m) =
+      λ i more. omega only (inside (suc i) more, put_length xs j m) in
+    let one = sum_take-put xs j m n here small in
+    let others = poured_sum c rest (put xs j m) (suc j) n after (omega only (sum_put xs j m here small, room)) in
+    let cases : (j < n) ⊎ (n ≤ j) = omega only in
+    ap (λ i. sum (take n (poured c c (suc j) rest (put xs i m)))) at ∙ others ∙ ap (λ s. s + sum (take (n - suc j) rest)) one
+    ∙ elim cases [
+      | inl lt ↦
+        let test : ltb j n ≡ true = grind only (lt) in
+        let split : n - j ≡ suc (n - suc j) = omega only (lt) in
+        rw (test, split) (omega only)
+      | inr ge ↦
+        let test : ltb j n ≡ false = grind only (ge) in
+        let none_left : n - j ≡ 0 = omega only (ge) in
+        let none_after : n - suc j ≡ 0 = omega only (ge) in
+        rw (test, none_left, none_after) (omega only)
+    ]
+
+joined_below : (x : ℕ) (vs ws : List ℕ) → below x vs + below x ws ≡ below x (vs ++ ws)
+joined_below x [] ws = omega only
+joined_below x (v ∷ vs) ws = omega only (joined_below x vs ws)
+
+joined_length : (vs ws : List ℕ) → length vs + length ws ≡ length (vs ++ ws)
+joined_length [] ws = omega only
+joined_length (v ∷ vs) ws = omega only (joined_length vs ws)
+
+poured_holds : (h g : State) (vs ws : List ℕ) → Holds h vs → Holds g ws → scale g ≡ scale h
+    → ((i : ℕ) → 0 < get_or g.counts i 0 → i < length h.counts) → length vs + length ws ≤ top
+    → Holds (measured h (poured (scale h) (scale g) 0 g.counts h.counts)) (vs ++ ws)
+poured_holds h g vs ws one other same inside room =
+    let small : sum h.counts + sum g.counts ≤ top = omega only (one.all, other.all, room) in
+    let reach : (i : ℕ) → 0 < get_or g.counts i 0 → 0 + i < length h.counts = λ i more. omega only (inside i more) in
+    let new = poured (scale h) (scale g) 0 g.counts h.counts in
+    let sums : (n : ℕ) → sum (take n new) ≡ sum (take n h.counts) + sum (take n g.counts) = λ n.
+      let whole : n - 0 ≡ n = omega only in
+      ap (λ c. sum (take n (poured (scale h) c 0 g.counts h.counts))) same
+      ∙ poured_sum (scale h) g.counts h.counts 0 n reach small
+      ∙ ap (λ k. sum (take n h.counts) + sum (take k g.counts)) whole in
+    let long = length h.counts + length g.counts in
+    record {
+      upto = λ n.
+        let theirs : sum (take n g.counts) ≡ below (first (scale h) n) ws =
+          other.upto n ∙ ap (λ c. below (first c n) ws) same in
+        sums n ∙ omega only (one.upto n, theirs) ∙ joined_below (first (scale h) n) vs ws;
+      all =
+        sym (sum_take-long new long (omega only (poured_length (scale h) (scale g) 0 g.counts h.counts)))
+        ∙ sums long
+        ∙ omega only (sum_take-long h.counts long (omega only), sum_take-long g.counts long (omega only), one.all, other.all)
+        ∙ joined_length vs ws;
+      few = omega only (joined_length vs ws, room);
+    }
+  where
+    sum_take-long : (xs : List ℕ) (n : ℕ) → length xs ≤ n → sum (take n xs) ≡ sum xs
+    sum_take-long xs n fits_in = ap sum (take_of_length-le xs fits_in)
+
+-- `with_room_for` changes no count.
+room_holds : (h g : State) (vs : List ℕ) → Holds h vs
+    → Holds (with_room_for h g) vs × (scale (with_room_for h g) ≡ scale h)
+      × (index (scale h) (peak g) < length (with_room_for h g).counts)
+room_holds h g vs holds =
+    let cases : (index (scale h) (peak g) < length h.counts) ⊎ (length h.counts ≤ index (scale h) (peak g)) = omega only in
+    elim cases [
+      | inl inside ↦ let test : fits h (peak g) ≡ true = grind only (inside) in rw test (holds, refl, inside)
+      | inr beyond ↦
+        let test : fits h (peak g) ≡ false = grind only (beyond) in
+        let further = index_mono (scale h) (peak g) g.greatest (value_between (scale g) g.greatest).0 in
+        let count = bins (scale h) g.greatest - length h.counts in
+        let long : length (h.counts ++ replicate count 0) ≡ length h.counts + count =
+          length-append h.counts (replicate count 0) ∙ ap (λ n. length h.counts + n) (length-replicate {A = ℕ} count 0) in
+        rw test
+          ( grown_holds h vs g.greatest g.greatest holds, refl
+          , omega only (long, further, beyond, index_bins (scale h) g.greatest) )
+    ]
+
+-- `add` of a histogram with the same digits and lowest value gives one that holds the values of both.
+pub added_holds : (h g : State) (vs ws : List ℕ) → Holds h vs → Holds g ws → scale g ≡ scale h → Sound g
+    → length vs + length ws ≤ top → Holds (added h g) (vs ++ ws)
+added_holds h g vs ws one other same sound small =
+    let cases : (total g ≡ 0) ⊎ (0 < total g) = omega only in
+    let (room, scale_is, inside) = room_holds h g vs one in
+    let r = with_room_for h g in
+    elim cases [
+      | inl nothing_there ↦
+        let test : eqb (total g) 0 ≡ true = grind only (nothing_there) in
+        let without : ws ≡ [] = is_nil ws (omega only (nothing_there, other.all)) in
+        rw test (subst (Holds h) (sym (append-nil vs) ∙ ap (λ l. vs ++ l) (sym without)) one)
+      | inr more ↦
+        let test : eqb (total g) 0 ≡ false = grind only (more) in
+        let reach : (i : ℕ) → 0 < get_or g.counts i 0 → i < length r.counts = λ i more.
+          let place = (reaches (scale h) g sound (length r.counts) inside i more).1 in
+          omega only (place, ap (λ c. index (scale h) (first c i)) same, index_first (scale h) i) in
+        let made = poured_holds r g vs ws room other (same ∙ sym scale_is) reach small in
+        rw test (subst (λ c. Holds (measured r (poured c (scale g) 0 g.counts r.counts)) (vs ++ ws)) scale_is made)
+    ]
+  where
+    is_nil : (l : List ℕ) → length l ≡ 0 → l ≡ []
+    is_nil [] _ = refl
+    is_nil (x ∷ l) clash = absurd (omega only (clash))

@@ -1,0 +1,19 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.example.crate.given use time_at-given
+from Rattle.hdrhistogram.specs.Lemmas.Recorded use Holds, below
+from RattleGenerated.Prelude use List, length, true, ℕ, ◌+◌, ◌≡◌
+
+-- The histogram holds the times that were seen, which `done` has in the order from the last to the first.
+abbrev pub time_at {𝓁} : time_at-given {𝓁, _}
+time_at = record {
+  loop-t = λ now.
+    (done : List ℕ) × Holds now.held done
+      × ((x : ℕ) → below x done + below x now.t-iterator ≡ below x now.times.now)
+      × (length done + length now.t-iterator ≡ length now.times.now)
+      × (now.held.auto ≡ true) × (now.held.low ≡ 1) × (now.held.digits ≡ 3);
+}

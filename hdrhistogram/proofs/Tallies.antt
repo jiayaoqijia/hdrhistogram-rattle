@@ -1,0 +1,270 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The goals of the loops over a list of counts.
+from RattleGenerated.Prelude use ThisTarget
+mod Tallies {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.hdrhistogram.crate.needs {𝓁} as needs
+from Rattle.hdrhistogram.specs.Counts use
+    drained, first_used, last_used, position, poured, put, saturated, sum, top
+from Rattle.hdrhistogram.specs.Lemmas.Counts use
+    drained_next, drained_none, element, first_none, first_some, last_none, last_some, position_eight, position_ends,
+    position_inside, position_next, poured_next, put_length, sum-split, sum_eight, sum_from, sum_next
+from Rattle.hdrhistogram.specs.Lemmas.States use last_at, used_inside
+from Rattle.hdrhistogram.specs.Scales use Scale, first, index
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.Bool use eqb, leb
+from native.List use drop, drop_of_length-le, get_elem?, get_or, get_or-eq_default, length, length-drop, length-set, set, take
+from std.Bool use cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- `sum`
+
+pub counts-sum-eights-preserved : needs.counts-sum-eights-preserved-goal
+counts-sum-eights-preserved known =
+    let xs = known.args.counts.now in
+    let (inside, all) = known.eights.invariant in
+    let step = sum_eight xs known.eights.i in
+    ( omega only (known.i.is, known.eights-test.is, known.len.ensures.value)
+    , rw (known.all.is, known.i.is, known.sum_of_eight.ensures.value) (omega only (step, all)) )
+
+pub counts-sum-ones-preserved : needs.counts-sum-ones-preserved-goal
+counts-sum-ones-preserved known =
+    let xs = known.args.counts.now in
+    let (inside, all) = known.ones.invariant in
+    let step = sum_next xs known.ones.i known.element-counts.is in
+    ( omega only (known.i.is, known.ones-test.is, known.len-2.ensures.value)
+    , rw (known.saturating_add-all.ensures.value, known.i.is) (omega only (step, all)) )
+
+-- ---- `position`
+
+pub counts-position-sum_of_eight-eight-requires-clause-small :
+    needs.counts-position-sum_of_eight-eight-requires-clause-small-goal
+counts-position-sum_of_eight-eight-requires-clause-small known =
+    omega only (known.requires.small known.if-exact.is, sum_eight known.args.counts.now known.eights.i,
+      sum_from known.args.counts.now known.eights.i)
+
+pub counts-position-eights-preserved : needs.counts-position-eights-preserved-goal
+counts-position-eights-preserved known =
+    let xs = known.args.counts.now in
+    let (more, less, inside, is) = known.eights.invariant in
+    let eight = known.sum_of_eight-eight.ensures.value in
+    let fits : known.eights.i + 8 ≤ length xs = omega only (known.eights-test.is, known.len.ensures.value) in
+    let step = position_eight known.eights.left xs known.eights.i fits
+      (subst (λ n. n < known.eights.left) eight known.if-eight-left.is) in
+    let left : known.left.result ≡ known.eights.left - sum (take 8 (drop known.eights.i xs)) =
+      known.left.is ∙ ap (λ n. known.eights.left - n) eight in
+    rw (left, known.i.is)
+      ( omega only (known.if-eight-left.is, eight)
+      , omega only (less, sum_eight xs known.eights.i)
+      , fits
+      , omega only (is, step) )
+
+pub counts-position-ones-preserved : needs.counts-position-ones-preserved-goal
+counts-position-ones-preserved known =
+    let xs = known.args.counts.now in
+    let (more, less, inside, is) = known.ones.invariant in
+    let found = known.element-counts.is in
+    let step = position_next known.ones.left xs known.ones.i found known.ones-test.is in
+    rw (known.left.is, known.i.is)
+      ( omega only (known.ones-test.is)
+      , omega only (less, sum_next xs known.ones.i found)
+      , omega only (at_bound xs known.ones.i found)
+      , omega only (is, step) )
+
+pub counts-position-returns-clause-is : needs.counts-position-returns-clause-is-goal
+counts-position-returns-clause-is known =
+    let xs = known.args.counts.now in
+    let (more, less, inside, is) = known.ones.invariant in
+    omega only (is, position_ends known.ones.left xs known.ones.i known.element-counts.is known.ones-test.is)
+
+-- ---- The first and the last one in use
+
+pub counts-first_used-returns-then-counts-ne0 : needs.counts-first_used-returns-then-counts-ne0-goal
+counts-first_used-returns-then-counts-ne0 known =
+    let xs = known.args.counts.now in
+    let is = element xs known.loop-i.i known.element-counts.is in
+    sym (first_some xs known.loop-i.i known.loop-i.invariant.1 (omega only (is, known.if-counts-ne0.is)))
+
+pub counts-first_used-loop-i-preserved : needs.counts-first_used-loop-i-preserved-goal
+counts-first_used-loop-i-preserved known =
+    let xs = known.args.counts.now in
+    let is = element xs known.loop-i.i known.element-counts.is in
+    let (inside, before) = known.loop-i.invariant in
+    rw known.i.is
+      ( omega only (at_bound xs known.loop-i.i known.element-counts.is)
+      , λ j less.
+        let cases : (j < known.loop-i.i) ⊎ (j ≡ known.loop-i.i) = omega only (less) in
+        elim cases [
+          | inl old ↦ before j old
+          | inr new ↦ ap (λ k. get_or xs k 0) new ∙ is ∙ known.if-counts-ne0.is
+        ] )
+
+pub counts-first_used-returns : needs.counts-first_used-returns-goal
+counts-first_used-returns known =
+    let xs = known.args.counts.now in
+    sym (first_none xs (λ j.
+      let cases : (j < known.loop-i.i) ⊎ (known.loop-i.i ≤ j) = omega only in
+      elim cases [
+        | inl old ↦ known.loop-i.invariant.1 j old
+        | inr past ↦ get_or-eq_default xs 0 (omega only (past, known.loop-i-test.is, known.len.ensures.value))
+      ]))
+
+pub counts-last_used-returns-then-counts-ne0 : needs.counts-last_used-returns-then-counts-ne0-goal
+counts-last_used-returns-then-counts-ne0 known =
+    let xs = known.args.counts.now in
+    let is = element xs known.end.result known.element-counts.is in
+    sym (last_some xs known.end.result
+      (λ j more. known.loop-end.invariant.1 j (omega only (more, known.end.is)))
+      (omega only (is, known.if-counts-ne0.is)))
+
+pub counts-last_used-loop-end-preserved : needs.counts-last_used-loop-end-preserved-goal
+counts-last_used-loop-end-preserved known =
+    let xs = known.args.counts.now in
+    let is = element xs known.end.result known.element-counts.is in
+    let (inside, after) = known.loop-end.invariant in
+    ( omega only (inside, known.end.is)
+    , λ j less.
+      let cases : (known.loop-end.end ≤ j) ⊎ (j ≡ known.end.result) = omega only (less, known.end.is) in
+      elim cases [
+        | inl old ↦ after j old
+        | inr new ↦ ap (λ k. get_or xs k 0) new ∙ is ∙ known.if-counts-ne0.is
+      ] )
+
+-- ---- `pour`
+
+pub counts-pour-first-requires : needs.counts-pour-first-requires-goal
+counts-pour-first-requires known =
+    (known.requires known.loop-j.j (omega only (known.if-n-ne0.is,
+      element known.args.source.now known.loop-j.j known.element-source.is))).0
+
+pub counts-pour-in_bounds-counts : needs.counts-pour-in_bounds-counts-goal
+counts-pour-in_bounds-counts known =
+    let there = (known.requires known.loop-j.j (omega only (known.if-n-ne0.is,
+      element known.args.source.now known.loop-j.j known.element-source.is))).1 in
+    let same : known.index-i.result ≡ index known.args.into (first known.args.from known.loop-j.j) =
+      known.index-i.ensures.value ∙ ap (index known.args.into) known.first.ensures.value in
+    omega only (there, same, known.loop-j.counts-keeps_length)
+
+put_is : (xs : List ℕ) (i k n x r : ℕ) → k ≡ i → ¬ (n ≡ 0) → get_elem? xs k ≡ some x → r ≡ saturated (x + n)
+    → set xs k r ≡ put xs i n
+put_is xs i k n x r at more found is =
+    let test : eqb n 0 ≡ false = grind only (more) in
+    rw test (rw (at, is, sym (element xs i (subst (λ q. get_elem? xs q ≡ some x) at found))) refl)
+
+pub counts-pour-loop-j-preserved : needs.counts-pour-loop-j-preserved-goal
+counts-pour-loop-j-preserved known =
+    let source = known.args.source.now in
+    let found = known.element-source.is in
+    let (inside, long, is) = known.loop-j.invariant in
+    let step = poured_next known.args.into known.args.from source known.loop-j.counts known.loop-j.j found in
+    let i = index known.args.into (first known.args.from known.loop-j.j) in
+    let same : known.if-n-ne0.counts ≡ put known.loop-j.counts i known.element-source.value =
+      elim known.if-n-ne0.branch [
+        | inl way ↦
+          way.counts-is
+          ∙ put_is known.loop-j.counts i way.index-i.result known.element-source.value way.element-counts.value
+              way.saturating_add-counts.result
+              (way.index-i.ensures.value ∙ ap (index known.args.into) way.first.ensures.value)
+              way.if-n-ne0.is way.element-counts.is way.saturating_add-counts.ensures.value
+        | inr way ↦ way.counts-is ∙ ap (put known.loop-j.counts i) (sym way.if-n-ne0.is)
+      ] in
+    rw known.j.is
+      ( omega only (at_bound source known.loop-j.j found)
+      , known.if-n-ne0.counts-keeps_length ∙ long
+      , ap (poured known.args.into known.args.from (known.loop-j.j + 1) (drop (known.loop-j.j + 1) source)) same
+        ∙ sym step ∙ is )
+
+-- ---- `drain`
+
+pub counts-drain-first-requires : needs.counts-drain-first-requires-goal
+counts-drain-first-requires known =
+    (known.requires known.loop-j.j (omega only (known.if-n-ne0.is,
+      element known.args.source.now known.loop-j.j known.element-source.is))).0
+
+pub counts-drain-in_bounds-counts : needs.counts-drain-in_bounds-counts-goal
+counts-drain-in_bounds-counts known =
+    let there = (known.requires known.loop-j.j (omega only (known.if-n-ne0.is,
+      element known.args.source.now known.loop-j.j known.element-source.is))).1 in
+    let same : known.index-i.result ≡ index known.args.into (first known.args.from known.loop-j.j) =
+      known.index-i.ensures.value ∙ ap (index known.args.into) known.first.ensures.value in
+    omega only (there, same, known.loop-j.counts-keeps_length)
+
+pub counts-drain-returns-then-counts-n : needs.counts-drain-returns-then-counts-n-goal
+counts-drain-returns-then-counts-n known =
+    let source = known.args.source.now in
+    let xs = known.loop-j.counts in
+    let i = index known.args.into (first known.args.from known.loop-j.j) in
+    let at : known.index-i.result ≡ i =
+      known.index-i.ensures.value ∙ ap (index known.args.into) known.first.ensures.value in
+    let is = element xs i (subst (λ q. get_elem? xs q ≡ some known.element-counts.value) at known.element-counts.is) in
+    let test : leb known.element-source.value (get_or xs i 0) ≡ false = grind only (is, known.if-counts-n.is) in
+    sym known.loop-j.invariant.2
+    ∙ drained_next known.args.into known.args.from source xs known.loop-j.j known.element-source.is
+    ∙ (rw test refl)
+
+pub counts-drain-loop-j-preserved : needs.counts-drain-loop-j-preserved-goal
+counts-drain-loop-j-preserved known =
+    let source = known.args.source.now in
+    let xs = known.loop-j.counts in
+    let found = known.element-source.is in
+    let n = known.element-source.value in
+    let (inside, long, is) = known.loop-j.invariant in
+    let i = index known.args.into (first known.args.from known.loop-j.j) in
+    let rest = drained known.args.into known.args.from (known.loop-j.j + 1) (drop (known.loop-j.j + 1) source) in
+    let same : rest known.if-n-ne0.counts
+        ≡ drained known.args.into known.args.from known.loop-j.j (drop known.loop-j.j source) xs =
+      elim known.if-n-ne0.branch [
+        | inl way ↦
+          let at : way.index-i.result ≡ i =
+            way.index-i.ensures.value ∙ ap (index known.args.into) way.first.ensures.value in
+          let value = element xs i (subst (λ q. get_elem? xs q ≡ some way.element-counts.value) at way.element-counts.is) in
+          let test : leb n (get_or xs i 0) ≡ true = grind only (value, way.if-counts-n.is) in
+          let new : known.if-n-ne0.counts ≡ set xs i (get_or xs i 0 - n) =
+            way.counts-is ∙ (rw (at, value) refl) in
+          ap rest new ∙ sym (drained_next known.args.into known.args.from source xs known.loop-j.j found ∙ (rw test refl))
+        | inr way ↦
+          ap rest way.counts-is
+          ∙ sym (drained_none known.args.into known.args.from source xs known.loop-j.j
+              (found ∙ ap some way.if-n-ne0.is))
+      ] in
+    rw known.j.is
+      ( omega only (at_bound source known.loop-j.j found)
+      , known.if-n-ne0.counts-keeps_length ∙ long
+      , same ∙ is )
+
+pub counts-drain-returns : needs.counts-drain-returns-goal
+counts-drain-returns known =
+    let source = known.args.source.now in
+    let (inside, long, is) = known.loop-j.invariant in
+    let over = drop_of_length-le source (omega only (known.loop-j-test.is, known.len.ensures.value)) in
+    sym is
+    ∙ ap (λ l. drained known.args.into known.args.from known.loop-j.j l known.loop-j.counts) over
+    ∙ ap some (sym known.end-counts)
+
+pub counts-last_used-loop-end-init : needs.counts-last_used-loop-end-init-goal
+counts-last_used-loop-end-init known =
+    ( omega only (known.len-end.ensures.value)
+    , λ j past. get_or-eq_default known.args.counts.now 0 (omega only (past, known.len-end.ensures.value)) )
+
+pub counts-last_used-returns : needs.counts-last_used-returns-goal
+counts-last_used-returns known =
+    sym (last_none known.args.counts.now
+      (λ j. known.loop-end.invariant.1 j (omega only (known.loop-end-test.is))))
+
+last_inside : (xs : List ℕ) (i : ℕ) → last_used xs ≡ some i → i < length xs
+last_inside xs i found = used_inside xs i (last_at xs i found).0
+
+pub counts-trimmed-overflow_add-result : needs.counts-trimmed-overflow_add-result-goal
+counts-trimmed-overflow_add-result known =
+    omega only (known.ranges.counts-length, known.wide_words.address_space,
+      last_inside known.args.counts.now known.in-Some.field-0 (sym known.last_used.ensures.value ∙ known.in-Some.is))
+
+pub counts-trimmed-index-requires : needs.counts-trimmed-index-requires-goal
+counts-trimmed-index-requires known =
+    omega only (last_inside known.args.counts.now known.in-Some.field-0 (sym known.last_used.ensures.value ∙ known.in-Some.is))

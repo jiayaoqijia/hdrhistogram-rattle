@@ -1,0 +1,78 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the operations return.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌, ◌<◌
+from Rattle.hdrhistogram.specs.Counts use drained, saturated
+from Rattle.hdrhistogram.specs.Floats use float, is_zero, rank, share
+from Rattle.hdrhistogram.specs.Scales use Scale, first, last, scale_for
+from Rattle.hdrhistogram.specs.States use
+    State, accepts, bucket_of, count_up_to, empty, fits, peak, scale, total
+from Rattle.hdrhistogram.types use
+    CannotRepresentSigFigBeyondLow, HighLessThanTwiceLow, LowExceedsMax, LowIsZero, SigFigExceedsMax,
+    SubtrahendCountExceedsMinuendCount, SubtrahendValueExceedsMinuendRange, ValueOutOfRangeResizeDisabled,
+    errors-CreationError, errors-RecordError, errors-SubtractionError, iterators-IterationValue
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIeee.Float use Float
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The first of these that is so is the error.
+abbrev pub creation : (low high digits : ℕ) → Result State errors-CreationError
+creation low high digits =
+    let c = scale_for low digits in
+    cond (ltb low 1) (Err LowIsZero) (
+    cond (ltb (2 ^ 63 - 1) low) (Err LowExceedsMax) (
+    cond (ltb high (2 * low)) (Err HighLessThanTwiceLow) (
+    cond (ltb 5 digits) (Err SigFigExceedsMax) (
+    cond (leb (c.unit + c.half) 62) (Ok (empty low high digits)) (Err CannotRepresentSigFigBeyondLow)))))
+
+abbrev pub record_result : State → ℕ → Result (Unit {0}) errors-RecordError
+record_result h value = cond (accepts h value) (Ok tt) (Err ValueOutOfRangeResizeDisabled)
+
+abbrev pub drain_result : Option (List ℕ) → Result (Unit {0}) errors-SubtractionError
+drain_result none = Err SubtrahendCountExceedsMinuendCount
+drain_result (some _) = Ok tt
+
+abbrev pub subtract_result : State → State → Result (Unit {0}) errors-SubtractionError
+subtract_result h other =
+    cond (eqb (total other) 0) (Ok tt) (
+    cond (fits h (peak other)) (drain_result (drained (scale h) (scale other) 0 other.counts h.counts))
+      (Err SubtrahendValueExceedsMinuendRange))
+
+-- The bucket of the value whose place in order is the rank of the quantile.
+abbrev pub value_at_quantile : State → Float → ℕ
+value_at_quantile h quantile =
+    let i = bucket_of h (rank quantile (total h)) in
+    cond (eqb (total h) 0) 0 (cond (is_zero quantile) (first (scale h) i) (last (scale h) i))
+
+-- The share of values up to the end of a value's bucket
+abbrev pub quantile_below : State → ℕ → Float
+quantile_below h value = cond (eqb (total h) 0) (float 1) (share (count_up_to h value) (total h))
+
+-- ---- Iterators
+
+-- What `iter_recorded` and `iter_all` say of a bucket: its highest value, its count, and the counts up to it.
+abbrev pub bucket : Scale → (total at n here : ℕ) → iterators-IterationValue
+bucket c total at n here =
+    record { value = last c at; count = n; since_last = n; count_to_here = here; total = total; }
+
+-- The buckets from number `at` on, which `rest` has the counts of, after `before` earlier values.
+abbrev pub buckets : Scale → (total at before : ℕ) → (rest : List ℕ) → List iterators-IterationValue
+buckets _ _ _ _ [] = []
+buckets c total at before (n ∷ rest) =
+    let here = saturated (before + n) in
+    bucket c total at n here
+      ∷ buckets c total (suc at) here rest
+
+-- The same without empty ones.
+abbrev pub used_buckets : Scale → (total at before : ℕ) → (rest : List ℕ) → List iterators-IterationValue
+used_buckets _ _ _ _ [] = []
+used_buckets c total at before (n ∷ rest) =
+    let here = saturated (before + n) in
+    cond (eqb n 0) (used_buckets c total (suc at) here rest)
+      (bucket c total at n here
+        ∷ used_buckets c total (suc at) here rest)

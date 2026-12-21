@@ -1,0 +1,74 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Finds the 99th percentile of some answer times, and proves what such a figure means.
+
+#![targets("x86_64-linux")]
+
+use hdrhistogram::Histogram;
+
+ghost { from Rattle.hdrhistogram.specs.Floats use rank };
+ghost { from Rattle.hdrhistogram.specs.Lemmas.Recorded use below };
+
+/// A time that a share `quantile` of all times don't exceed, to three digits. The contract speaks of the times alone:
+/// at least `k` of them are up to the result, and fewer than `k` are more than 0.1 % below it, where `k` is the rank of
+/// the quantile.
+#[total]
+pub fn time_at(times: &[u64], quantile: f64) -> Option<u64>
+    ensures none { result ≡ None → length times.now ≡ 0 }
+    ensures time {
+        (t : ℕ) → result ≡ Some t →
+          let k = rank quantile (length times.now) in
+          (k ≤ below (t + 1) times.now) × (below (t - t / 1000) times.now < k)
+    }
+{
+    let Ok(mut held) = Histogram::new(3) else {
+        return None;
+    };
+    for &t in times {
+        let _ = held.record(t);
+    }
+    if held.is_empty() {
+        return None;
+    }
+    Some(held.highest_equivalent(held.value_at_quantile(quantile)))
+}
+
+#[unconfined]
+fn main() {
+    // A histogram that grows as needed and keeps 3 digits
+    let mut times = Histogram::new(3).unwrap();
+    for i in 1..=10_000u32 {
+        times.record(i as u64 * 7).unwrap();
+    }
+    assert!(times.len() == 10_000);
+    assert!(times.min() == 7 && times.max() == 70_015);
+    println!("p50 {}", times.value_at_quantile(0.5));
+    println!("p99 {}", times.value_at_quantile(0.99));
+    println!("max {}", times.value_at_quantile(1.0));
+
+    // The counts of another one, from a second machine
+    let mut others = Histogram::new_with_bounds(1, 1_000_000, 3).unwrap();
+    others.record_n(500_000, 200).unwrap();
+    times.add(&others).unwrap();
+    println!("p99 of both {}", times.value_at_quantile(0.99));
+
+    // Without a bucket for it, a value is refused.
+    assert!(others.record(10_000_000).is_err());
+
+    let mut small = Histogram::new(3).unwrap();
+    small.record(1200).unwrap();
+    small.record_n(90, 5).unwrap();
+    assert!(small.value_at_quantile(0.99) == 1200);
+    for item in small.iter_recorded() {
+        println!("up to {}: {} times", item.value_iterated_to(), item.count_at_value());
+    }
+
+    let few = [120, 95, 130, 88, 4_000_000_000];
+    for quantile in [0.5, 0.99] {
+        match time_at(&few, quantile) {
+            Some(time) => println!("{} of a few: {}", quantile, time),
+            None => println!("no times"),
+        }
+    }
+}

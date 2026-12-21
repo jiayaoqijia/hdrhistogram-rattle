@@ -1,0 +1,21 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `Scales` says which values are counted together, `Counts` what a list of counts tells, and `States` what a
+-- histogram is and what each operation makes of it. `Floats` has the steps that round, and `Answers` what is returned. `Lemmas` has what follows for callers.
+
+pub mod Answers
+pub mod Counts
+pub mod Floats
+pub mod Lemmas
+pub mod Scales
+pub mod States
+pub use Rattle.core.specs.Numbers.F64 as f64
+pub use Rattle.core.specs.Traits.Clone as clone
+pub use Rattle.core.specs.Traits.Iterator as iter
+pub use Rattle.core.specs.Traits.Iterator.Remaining as remaining
+pub from Answers use *
+pub from Counts use *
+pub from Floats use *
+pub from Scales use *
+pub from States use *

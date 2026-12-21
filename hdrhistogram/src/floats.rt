@@ -1,0 +1,76 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The steps that use floats. This module is in the Rust dialect, where a float may be a NaN and `as` rounds.
+
+#![dialect(Rust)]
+
+/// Which value in order is at a quantile: 1 for the first one.
+pub(crate) fn rank(quantile: f64, total: u64) -> u64
+    ensures { result ≡ specs.rank quantile total }
+{
+    if quantile >= 1.0 {
+        return total;
+    }
+    let rank = (quantile * total as f64).ceil() as u64;
+    rank.max(1).min(total)
+}
+
+pub(crate) fn is_zero(quantile: f64) -> bool
+    ensures { result ≡ specs.is_zero quantile }
+{
+    quantile == 0.0
+}
+
+/// `part` as a share of `all`.
+pub(crate) fn share(part: u64, all: u64) -> f64
+    ensures { specs.f64.forget_nan_bits result ≡ specs.share part all }
+{
+    part as f64 / all as f64
+}
+
+pub(crate) fn hundredth(percentile: f64) -> f64
+    ensures { specs.f64.forget_nan_bits result ≡ specs.hundredth percentile }
+{
+    percentile / 100.0
+}
+
+pub(crate) fn times_hundred(quantile: f64) -> f64
+    ensures { specs.f64.forget_nan_bits result ≡ specs.times_hundred quantile }
+{
+    quantile * 100.0
+}
+
+/// One step of the mean: `count` more values around `middle`.
+pub(crate) fn mean_step(sum: f64, middle: u64, count: u64, total: u64) -> f64 {
+    sum + middle as f64 * count as f64 / total as f64
+}
+
+/// One step of the sum of the squared distances from the mean.
+pub(crate) fn spread_step(sum: f64, mean: f64, middle: u64, count: u64) -> f64 {
+    let distance = middle as f64 - mean;
+    sum + distance * distance * count as f64
+}
+
+pub(crate) fn root_of_share(sum: f64, total: u64) -> f64 {
+    (sum / total as f64).sqrt()
+}
+
+/// The next level of `iter_log`, as a float and as the highest value up to it.
+pub(crate) fn next_level(level: f64, base: f64) -> f64 {
+    level * base
+}
+
+pub(crate) fn whole(level: f64) -> u64 {
+    level as u64
+}
+
+pub(crate) fn from_whole(value: u64) -> f64 {
+    value as f64
+}
+
+pub(crate) fn is_above_one(base: f64) -> bool
+    ensures { result ≡ specs.is_above_one base }
+{
+    base > 1.0
+}

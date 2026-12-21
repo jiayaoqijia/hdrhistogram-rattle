@@ -1,0 +1,12 @@
+{
+  "name": "hdrhistogram-rattle",
+  "version": "0.1.0",
+  "description": "Use hdrhistogram-rattle, a proved histogram of high dynamic range for Rattle: it counts latencies and other values to a fixed number of significant digits, and gives percentiles whose meaning is a theorem.",
+  "author": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/jiayaoqijia/hdrhistogram-rattle",
+  "repository": "https://github.com/jiayaoqijia/hdrhistogram-rattle"
+}

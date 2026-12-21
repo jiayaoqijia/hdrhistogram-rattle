@@ -1,0 +1,121 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The goals of the steps that round. An operation's result is known up to the bits of a NaN.
+from RattleGenerated.Prelude use ThisTarget
+mod Rounding {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use max, min, ℕ
+use Rattle.hdrhistogram.crate.needs {𝓁} as needs
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.hdrhistogram.specs.Answers use value_at_quantile
+from Rattle.hdrhistogram.specs.Floats use float, hundredth, is_zero, rank, share, times_hundred
+from Rattle.hdrhistogram.specs.Scales use first, last
+from Rattle.hdrhistogram.specs.States use State, bucket_of, scale, total
+from RattleIeee.Arithmetic use div, mul, to_whole, toward_positive
+from RattleIeee.Float use Float, binary64, canonicalize, fin, inf, is_nan, nan
+from RattleIeee.Convert use rounded
+from RattleIntegers.Integer use pos
+from RattleSep.Proofs.Floats use rounded_same
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use of_int-fits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int
+from RattleTriples.Tests use T
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- A conversion from a format to itself only forgets the bits of a NaN
+
+number_is : (x : Float) → is_nan x ≡ false → canonicalize x ≡ x
+number_is (nan _ _ _) clash = absurd (cc only (clash))
+number_is (inf _) _ = refl
+number_is (fin _ _ _) _ = refl
+
+float_same : (n : ℕ) → rounded binary64 (float n) ≡ float n
+float_same n =
+    rounded_same binary64 (float n) (of_int-fits binary64 (pos n)) ∙ number_is (float n) (is_nan-of_int binary64 (pos n))
+
+mul_left : (x y : Float) → mul binary64 (canonicalize x) y ≡ mul binary64 x y
+mul_left (nan _ _ _) y = refl
+mul_left (inf _) y = refl
+mul_left (fin _ _ _) y = refl
+
+div_left : (x y : Float) → div binary64 (canonicalize x) y ≡ div binary64 x y
+div_left (nan _ _ _) y = refl
+div_left (inf _) y = refl
+div_left (fin _ _ _) y = refl
+
+pub floats-share-returns : needs.floats-share-returns-goal
+floats-share-returns known =
+    known.div.ensures.value
+    ∙ ap (λ x. div binary64 x (rounded binary64 (float known.args.all))) (float_same known.args.part)
+    ∙ ap (div binary64 (float known.args.part)) (float_same known.args.all)
+
+pub floats-hundredth-returns : needs.floats-hundredth-returns-goal
+floats-hundredth-returns known =
+    known.div.ensures.value
+    ∙ ap (λ x. div binary64 x (float 100)) (rounded_same binary64 known.args.percentile known.ranges.percentile.0)
+    ∙ div_left known.args.percentile (float 100)
+
+pub floats-times_hundred-returns : needs.floats-times_hundred-returns-goal
+floats-times_hundred-returns known =
+    known.mul.ensures.value
+    ∙ ap (λ x. mul binary64 x (float 100)) (rounded_same binary64 known.args.quantile known.ranges.quantile.0)
+    ∙ mul_left known.args.quantile (float 100)
+
+-- What follows doesn't look at the bits of a NaN.
+whole_same : (x : Float) → to_whole toward_positive binary64 (canonicalize x) ≡ to_whole toward_positive binary64 x
+whole_same (nan _ _ _) = refl
+whole_same (inf _) = refl
+whole_same (fin _ _ _) = refl
+
+cast_same : (x : Float) → float_as_unsigned 64 (canonicalize x) ≡ float_as_unsigned 64 x
+cast_same (nan _ _ _) = refl
+cast_same (inf _) = refl
+cast_same (fin _ _ _) = refl
+
+pub floats-rank-returns : needs.floats-rank-returns-goal
+floats-rank-returns known =
+    let q = known.args.quantile in
+    let total = known.args.total in
+    let product : canonicalize known.mul.result ≡ mul binary64 q (float total) =
+      known.mul.ensures.value
+      ∙ ap (λ x. mul binary64 (rounded binary64 q) x) (float_same total)
+      ∙ ap (λ x. mul binary64 x (float total)) (rounded_same binary64 q known.ranges.quantile.0)
+      ∙ mul_left q (float total) in
+    let up : canonicalize known.ceil.result
+        ≡ to_whole toward_positive binary64 (mul binary64 q (float total)) =
+      known.ceil.ensures.value ∙ sym (whole_same known.mul.result) ∙ ap (to_whole toward_positive binary64) product in
+    let cast : known.cast-rank.result
+        ≡ float_as_unsigned 64 (to_whole toward_positive binary64 (mul binary64 q (float total))) =
+      known.cast-rank.ensures.value ∙ sym (cast_same known.ceil.result) ∙ ap (float_as_unsigned 64) up in
+    grind (auto, cast, known.max.ensures.value, known.min.ensures.value, known.if-quantile-ge.is)
+
+rank_same : (q : Float) (total : ℕ) → rank (canonicalize q) total ≡ rank q total
+rank_same (nan _ _ _) total = refl
+rank_same (inf _) total = refl
+rank_same (fin _ _ _) total = refl
+
+zero_same : (q : Float) → is_zero (canonicalize q) ≡ is_zero q
+zero_same (nan _ _ _) = refl
+zero_same (inf _) = refl
+zero_same (fin _ _ _) = refl
+
+at_place : State → ℕ → Bool → ℕ
+at_place h k zeroth =
+    cond (eqb (total h) 0) 0 (cond zeroth (first (scale h) (bucket_of h k)) (last (scale h) (bucket_of h k)))
+
+value_same : (h : State) (q : Float) → value_at_quantile h (canonicalize q) ≡ value_at_quantile h q
+unfolding at_place
+value_same h q = ap (λ k. at_place h k (is_zero (canonicalize q))) (rank_same q (total h))
+    ∙ ap (at_place h (rank q (total h))) (zero_same q)
+
+pub impl-Histogram-value_at_percentile-returns : needs.impl-Histogram-value_at_percentile-returns-goal
+impl-Histogram-value_at_percentile-returns known =
+    let h = known.args.self.now in
+    let q = known.hundredth.result in
+    known.value_at_quantile.ensures.value ∙ sym (value_same h q)
+    ∙ ap (value_at_quantile h) known.hundredth.ensures.value

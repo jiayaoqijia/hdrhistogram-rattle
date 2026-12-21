@@ -1,0 +1,325 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The buckets of a scale follow each other without a gap, and each is narrow enough.
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Scales use
+    Scale, doublings, first, highest, index, last, lowest, scale_for, width
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Bool use ltb
+from native.Nat use
+    add-mul-div_right, div-add-mod', div-eq_of_lt, div-lt_iff_lt-mul, div-mul-le_self, le-div_iff_mul-le, le_antisymm,
+    lt-div-mul-add, mod-eq_of_lt, mod-lt, mul_assoc, mul-le-mul_right, mul-lt-mul_of_pos_right, pow-add, pow-suc
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Powers of two
+
+pub log2_is : (k n : ℕ) → 2 ^ k ≤ n → n < 2 ^ suc k → log2 n ≡ k
+log2_is k n low high =
+    let more : 0 < n = omega only (low, two-pow-pos k) in
+    let cases : (log2 n < k) ⊎ (log2 n ≡ k) ⊎ (k < log2 n) = omega only in
+    elim cases [
+      | inl below ↦ absurd (omega only (two-pow-le-two-pow (suc (log2 n)) k below, lt-log2_self n, low))
+      | inr (inl same) ↦ same
+      | inr (inr above) ↦ absurd (omega only (two-pow-le-two-pow (suc k) (log2 n) above, log2_self-le n more, high))
+    ]
+
+pub log2_below : (k n : ℕ) → n < 2 ^ suc k → log2 n ≤ k
+log2_below k n high =
+    let cases : (log2 n ≤ k) ⊎ (k < log2 n) = omega only in
+    elim cases [
+      | inl small ↦ small
+      | inr above ↦
+        let sign : (n ≡ 0) ⊎ (0 < n) = omega only in
+        elim sign [
+          | inl none ↦ rw none omega
+          | inr more ↦
+            absurd (omega only (two-pow-le-two-pow (suc k) (log2 n) above, log2_self-le n more, high))
+        ]
+    ]
+
+quotient : (v s w : ℕ) → 0 < w → s * w ≤ v → v < suc s * w → v / w ≡ s
+quotient v s w some low high =
+    let one : s ≤ v / w = (le-div_iff_mul-le {k = w} {x = s} {y = v} some).1 low in
+    let two : v / w < suc s = (div-lt_iff_lt-mul {k = w} {x = v} {y = suc s} some).1 high in
+    omega only (one, two)
+
+-- 2 ^ half buckets of a width, in one number
+pub joined : (c : Scale) (k : ℕ) → 2 ^ c.half * 2 ^ (c.unit + k) ≡ 2 ^ (c.unit + c.half + k)
+joined c k =
+    let order : c.half + (c.unit + k) ≡ c.unit + c.half + k = omega only in
+    sym (pow-add 2 c.half (c.unit + k)) ∙ ap (λ n. 2 ^ n) order
+
+-- ---- Where a value is: after `k` doublings, and in the bucket that starts at `s` widths
+
+pub record At (c : Scale) (v k s : ℕ) : Type 0 where
+  pub low : s * 2 ^ (c.unit + k) ≤ v
+  pub high : v < suc s * 2 ^ (c.unit + k)
+  pub small : s < 2 * 2 ^ c.half
+  pub large : (k ≡ 0) ⊎ (2 ^ c.half ≤ s)
+
+below_top : (s h w : ℕ) → s < 2 * h → suc s * w ≤ 2 * (h * w)
+below_top s h w small = omega only (mul-le-mul_right {m = suc s} {n = 2 * h} w small, mul_assoc 2 h w)
+
+pub at_doublings : (c : Scale) (v k s : ℕ) → At c v k s → doublings c v ≡ k
+at_doublings c v k s at =
+    let top : v < 2 ^ suc (c.unit + c.half + k) =
+      omega only (at.high, below_top s (2 ^ c.half) (2 ^ (c.unit + k)) at.small, joined c k,
+        pow-suc 2 (c.unit + c.half + k)) in
+    elim at.large [
+      | inl none ↦
+        let less : log2 v ≤ c.unit + c.half + k = log2_below (c.unit + c.half + k) v top in
+        omega only (less, none)
+      | inr half ↦
+        let bottom : 2 ^ (c.unit + c.half + k) ≤ v =
+          omega only (at.low, mul-le-mul_right {m = 2 ^ c.half} {n = s} (2 ^ (c.unit + k)) half, joined c k) in
+        omega only (log2_is (c.unit + c.half + k) v bottom top)
+    ]
+
+pub at_index : (c : Scale) (v k s : ℕ) → At c v k s → index c v ≡ k * 2 ^ c.half + s
+at_index c v k s at =
+    let same = at_doublings c v k s at in
+    rw same
+      (ap (λ q. k * 2 ^ c.half + q) (quotient v s (2 ^ (c.unit + k)) (two-pow-pos (c.unit + k)) at.low at.high))
+
+pub is_at : (c : Scale) (v : ℕ) → At c v (doublings c v) (v / width c v)
+is_at c v = record {
+  low = div-mul-le_self v w;
+  high = omega only (lt-div-mul-add {a = v} {b = w} some);
+  small = (div-lt_iff_lt-mul {k = w} {x = v} {y = 2 * 2 ^ c.half} some).1 top;
+  large = large;
+}
+  where
+    k : ℕ
+    k = doublings c v
+    w : ℕ
+    w = width c v
+    some : 0 < width c v
+    some = two-pow-pos (c.unit + doublings c v)
+    top : v < 2 * 2 ^ c.half * width c v
+    top =
+        let reach : suc (log2 v) ≤ suc (c.unit + c.half + doublings c v) = omega only in
+        omega only (lt-log2_self v, two-pow-le-two-pow (suc (log2 v)) (suc (c.unit + c.half + doublings c v)) reach,
+          pow-suc 2 (c.unit + c.half + doublings c v), joined c (doublings c v),
+          mul_assoc 2 (2 ^ c.half) (width c v))
+    large : (doublings c v ≡ 0) ⊎ (2 ^ c.half ≤ v / width c v)
+    large =
+        let cases : (doublings c v ≡ 0) ⊎ (0 < doublings c v) = omega only in
+        elim cases [
+          | inl none ↦ inl none
+          | inr more ↦
+            let whole : log2 v ≡ c.unit + c.half + doublings c v = omega only (more) in
+            let sign : (v ≡ 0) ⊎ (0 < v) = omega only in
+            elim sign [
+              | inl zero_v ↦ absurd (omega only (more, ap log2 zero_v))
+              | inr some_v ↦
+                let bottom : 2 ^ c.half * width c v ≤ v =
+                  omega only (log2_self-le v some_v, ap (λ n. 2 ^ n) whole, joined c (doublings c v)) in
+                inr ((le-div_iff_mul-le {k = width c v} {x = 2 ^ c.half} {y = v} some).1 bottom)
+            ]
+        ]
+
+-- ---- A number of a bucket, as its doublings and its widths
+
+pub record Parts (c : Scale) (i k s : ℕ) : Type 0 where
+  pub whole : i ≡ k * 2 ^ c.half + s
+  pub small : s < 2 * 2 ^ c.half
+  pub large : (k ≡ 0) ⊎ (2 ^ c.half ≤ s)
+
+pub parts_of : (c : Scale) (i : ℕ) → (k s : ℕ) × Parts c i k s
+parts_of c i =
+    let b = 2 ^ c.half in
+    let some : 0 < 2 ^ c.half = two-pow-pos c.half in
+    let cases : (i < 2 ^ c.half) ⊎ (2 ^ c.half ≤ i) = omega only in
+    elim cases [
+      | inl less ↦ (0, i, record { whole = omega only; small = omega only (less); large = inl refl; })
+      | inr more ↦
+        let one : 1 ≤ i / 2 ^ c.half = (le-div_iff_mul-le {k = 2 ^ c.half} {x = 1} {y = i} some).1 (omega only (more)) in
+        let rest : i % 2 ^ c.half < 2 ^ c.half = mod-lt i {m = 2 ^ c.half} some in
+        ( i / 2 ^ c.half - 1
+        , 2 ^ c.half + i % 2 ^ c.half
+        , record {
+            whole = again (i / 2 ^ c.half) (2 ^ c.half) (i % 2 ^ c.half) i one (div-add-mod' i (2 ^ c.half));
+            small = omega only (rest);
+            large = inr (omega only);
+          } )
+    ]
+  where
+    again : (q b r i : ℕ) → 1 ≤ q → q * b + r ≡ i → i ≡ (q - 1) * b + (b + r)
+    again zero b r i one is = absurd (omega only (one))
+    again (suc q) b r i one is =
+        let back : suc q - 1 ≡ q = omega only in
+        rw back (omega only (is))
+
+pub first_of : (c : Scale) (i k s : ℕ) → Parts c i k s → first c i ≡ s * 2 ^ (c.unit + k)
+first_of c i k s parts =
+    let cases : (s < 2 ^ c.half) ⊎ (2 ^ c.half ≤ s) = omega only in
+    elim cases [
+      | inl less ↦
+        let none : k ≡ 0 = elim parts.large [ inl is ↦ is | inr more ↦ absurd (omega only (less, more)) ] in
+        let same : i ≡ s = parts.whole ∙ ap (λ n. n * 2 ^ c.half + s) none ∙ omega only in
+        let test : ltb i (2 ^ c.half) ≡ true = grind only (same, less) in
+        let plain : c.unit + k ≡ c.unit = omega only (none) in
+        rw (test, same, plain) refl
+      | inr more ↦ upper more
+    ]
+  where
+    upper : 2 ^ c.half ≤ s → first c i ≡ s * 2 ^ (c.unit + k)
+    upper more =
+        let b = 2 ^ c.half in
+        let some : 0 < 2 ^ c.half = two-pow-pos c.half in
+        let less : s - 2 ^ c.half < 2 ^ c.half = omega only (parts.small, more) in
+        let split : i ≡ s - 2 ^ c.half + suc k * 2 ^ c.half = omega only (parts.whole, more) in
+        let q : i / 2 ^ c.half ≡ suc k =
+          quotient i (suc k) (2 ^ c.half) some (omega only (split)) (omega only (split, less)) in
+        let r : i % 2 ^ c.half ≡ s - 2 ^ c.half = omega only (div-add-mod' i (2 ^ c.half), split, ap (λ n. n * 2 ^ c.half) q) in
+        let big : 2 ^ c.half ≤ i = omega only (split) in
+        let test : ltb i (2 ^ c.half) ≡ false = grind only (big) in
+        let sum : 2 ^ c.half + (s - 2 ^ c.half) ≡ s = omega only (more) in
+        let shift : c.unit + (suc k - 1) ≡ c.unit + k = omega only in
+        rw (test, q, r, sum, shift) refl
+
+pub next_part : (c : Scale) (i k s : ℕ) → Parts c i k s → first c (suc i) ≡ suc s * 2 ^ (c.unit + k)
+next_part c i k s parts =
+    let cases : (suc s < 2 * 2 ^ c.half) ⊎ (suc s ≡ 2 * 2 ^ c.half) = omega only (parts.small) in
+    elim cases [
+      | inl less ↦
+        first_of c (suc i) k (suc s) (record {
+          whole = omega only (parts.whole);
+          small = less;
+          large = elim parts.large [ inl none ↦ inl none | inr more ↦ inr (omega only (more)) ];
+        })
+      | inr full ↦
+        first_of c (suc i) (suc k) (2 ^ c.half) (record {
+          whole = omega only (parts.whole, full);
+          small = omega only (two-pow-pos c.half);
+          large = inr (omega only);
+        })
+        ∙ doubled full
+    ]
+  where
+    doubled : suc s ≡ 2 * 2 ^ c.half → 2 ^ c.half * 2 ^ (c.unit + suc k) ≡ suc s * 2 ^ (c.unit + k)
+    doubled full =
+        let up : 2 ^ (c.unit + suc k) ≡ 2 ^ (c.unit + k) * 2 =
+          ap (λ n. 2 ^ n) (let same : c.unit + suc k ≡ suc (c.unit + k) = omega only in same) ∙ pow-suc 2 (c.unit + k) in
+        rw (up, full) (omega only)
+
+-- ---- What a reader wants to know
+
+-- The first bucket starts at 0, and each one starts below the next.
+pub first-zero : (c : Scale) → first c 0 ≡ 0
+first-zero c = first_of c 0 0 0 (record {
+  whole = omega only; small = omega only (two-pow-pos c.half); large = inl refl; }) ∙ omega only
+
+pub first_rises : (c : Scale) (i : ℕ) → first c i < first c (suc i)
+first_rises c i =
+    let (k, s, parts) = parts_of c i in
+    omega only (first_of c i k s parts, next_part c i k s parts, two-pow-pos (c.unit + k))
+
+pub first_mono : (c : Scale) (i j : ℕ) → i ≤ j → first c i ≤ first c j
+first_mono c i zero less = rw (let none : i ≡ 0 = omega only (less) in none) (omega only)
+first_mono c i (suc j) less =
+    let cases : (i ≤ j) ⊎ (i ≡ suc j) = omega only (less) in
+    elim cases [
+      | inl before ↦ omega only (first_mono c i j before, first_rises c j)
+      | inr same ↦ rw same (omega only)
+    ]
+
+-- A value is in the bucket that its index names, and in no other one.
+pub index_in : (c : Scale) (v : ℕ) → (first c (index c v) ≤ v) × (v < first c (suc (index c v)))
+index_in c v =
+    let at = is_at c v in
+    let parts : Parts c (index c v) (doublings c v) (v / width c v) =
+      record { whole = refl; small = at.small; large = at.large; } in
+    ( omega only (first_of c (index c v) (doublings c v) (v / width c v) parts, at.low)
+    , omega only (next_part c (index c v) (doublings c v) (v / width c v) parts, at.high) )
+
+pub index_is : (c : Scale) (v i : ℕ) → first c i ≤ v → v < first c (suc i) → index c v ≡ i
+index_is c v i low high =
+    let (k, s, parts) = parts_of c i in
+    at_index c v k s (record {
+      low = omega only (low, first_of c i k s parts);
+      high = omega only (high, next_part c i k s parts);
+      small = parts.small;
+      large = parts.large;
+    })
+    ∙ sym parts.whole
+
+pub index_first : (c : Scale) (i : ℕ) → index c (first c i) ≡ i
+index_first c i = index_is c (first c i) i (omega only) (first_rises c i)
+
+pub index_mono : (c : Scale) (v w : ℕ) → v ≤ w → index c v ≤ index c w
+index_mono c v w less =
+    let cases : (index c v ≤ index c w) ⊎ (suc (index c w) ≤ index c v) = omega only in
+    elim cases [
+      | inl is ↦ is
+      | inr more ↦
+        absurd (omega only (first_mono c (suc (index c w)) (index c v) more, (index_in c v).0, (index_in c w).1, less))
+    ]
+
+-- `lowest`, `highest` and `width` speak of that bucket.
+pub lowest_is : (c : Scale) (v : ℕ) → lowest c v ≡ first c (index c v)
+lowest_is c v =
+    let at = is_at c v in
+    sym (first_of c (index c v) (doublings c v) (v / width c v)
+      (record { whole = refl; small = at.small; large = at.large; }))
+
+pub first_next : (c : Scale) (v : ℕ) → first c (suc (index c v)) ≡ lowest c v + width c v
+first_next c v =
+    let at = is_at c v in
+    next_part c (index c v) (doublings c v) (v / width c v)
+      (record { whole = refl; small = at.small; large = at.large; })
+    ∙ omega only
+
+pub highest_is : (c : Scale) (v : ℕ) → highest c v ≡ last c (index c v)
+highest_is c v =
+    let plus : index c v + 1 ≡ suc (index c v) = omega only in
+    let some : 0 < width c v = two-pow-pos (c.unit + doublings c v) in
+    rw plus (omega only (first_next c v, some))
+
+-- ---- How narrow the buckets are
+
+-- 10 ^ digits is no more than the number of buckets of each width.
+pub enough : (low digits : ℕ) → 10 ^ digits ≤ 2 ^ (scale_for low digits).half
+enough low digits =
+    let n = 2 * 10 ^ digits - 1 in
+    omega only (lt-log2_self (2 * 10 ^ digits - 1), pow-suc 2 (log2 (2 * 10 ^ digits - 1)))
+
+-- A bucket is as narrow as buckets get, or its width is at most its lowest value / 10 ^ digits.
+pub narrow : (low digits v : ℕ) → let c = scale_for low digits in
+    (width c v ≡ 2 ^ c.unit) ⊎ (width c v * 10 ^ digits ≤ lowest c v)
+narrow low digits v =
+    let c = scale_for low digits in
+    elim (is_at c v).large [
+      | inl none ↦ inl (let same : c.unit + doublings c v ≡ c.unit = omega only (none) in ap (λ n. 2 ^ n) same)
+      | inr more ↦
+        inr (tight (width c v) (10 ^ digits) (2 ^ c.half) (v / width c v) (enough low digits) more)
+    ]
+  where
+    tight : (w d h s : ℕ) → d ≤ h → h ≤ s → w * d ≤ s * w
+    tight w d h s one two = omega only (mul-le-mul_right {m = d} {n = s} w (omega only (one, two)))
+
+-- So values that are counted together differ by at most a part in 10 ^ digits of each, from low * 10 ^ digits on.
+pub close : (low digits v w : ℕ) → 0 < low → let c = scale_for low digits in
+    index c v ≡ index c w → low * 10 ^ digits ≤ w → (v - w) * 10 ^ digits ≤ w × (w - v) * 10 ^ digits ≤ w
+close low digits v w some same far =
+    let c = scale_for low digits in
+    let one = index_in c v in
+    let two = index_in c w in
+    let start : first c (index c v) ≡ lowest c w = ap (first c) same ∙ sym (lowest_is c w) in
+    let end : first c (suc (index c v)) ≡ lowest c w + width c w = ap (λ i. first c (suc i)) same ∙ first_next c w in
+    let below : lowest c w ≤ w = omega only (two.0, lowest_is c w) in
+    let bound : width c w * 10 ^ digits ≤ w =
+      elim (narrow low digits w) [
+        | inl least ↦
+          let small : width c w ≤ low = omega only (least, log2_self-le low some) in
+          omega only (mul-le-mul_right {m = width c w} {n = low} (10 ^ digits) small, far)
+        | inr is ↦ omega only (is, below)
+      ] in
+    let up : v - w ≤ width c w = omega only (one, start, end, below) in
+    let down : w - v ≤ width c w = omega only (two.1, first_next c w, one.0, start) in
+    ( omega only (mul-le-mul_right {m = v - w} {n = width c w} (10 ^ digits) up, bound)
+    , omega only (mul-le-mul_right {m = w - v} {n = width c w} (10 ^ digits) down, bound) )

@@ -1,0 +1,145 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Which values are counted together: the arithmetic from values to buckets and back.
+
+use std::marker::Model;
+
+/// A scale, with what makes its arithmetic fast.
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    unit: u32,
+    half: u32,
+    /// Leading zeros of a value whose bucket isn't wider than the first ones.
+    zeros: u32,
+    /// 2^(unit + half), so that `value | floor` has no more leading zeros than that.
+    floor: u64,
+
+    ghost narrow: { unit + half ≤ 62 },
+    ghost few: { half ≤ 17 },
+    ghost zeros_is: { zeros + (unit + half) ≡ 63 },
+    ghost floor_is: { floor ≡ 2 ^ (unit + half) },
+}
+
+impl Model for Layout {
+    ghost Value = { specs.Scale };
+    ghost Layout = { λ unit half _ _. record { unit = unit; half = half; } };
+}
+
+impl Layout {
+    /// `None` if the buckets that are `2^unit` wide would go beyond 2^63.
+    pub(crate) fn new(low: u64, digits: u8) -> Option<Layout>
+        requires { 0 < low × digits ≤ 5 }
+        ensures {
+            let c = specs.scale_for low digits in
+            result ≡ cond (leb (c.unit + c.half) 62) (Some c) None
+        }
+    {
+        let unit = 63 - low.leading_zeros();
+        let half = match digits {
+            0 => 0,
+            1 => 4,
+            2 => 7,
+            3 => 10,
+            4 => 14,
+            _ => 17,
+        };
+        if unit + half > 62 {
+            return None;
+        }
+        Some(Layout { unit, half, zeros: 63 - unit - half, floor: 1 << (unit + half) })
+    }
+
+    #[inline(always)]
+    fn doublings(&self, value: u64) -> u32
+        ensures is { result ≡ specs.doublings self.now value }
+        ensures small { self.now.unit + self.now.half + result ≤ 63 }
+    {
+        self.zeros - (value | self.floor).leading_zeros()
+    }
+
+    #[inline]
+    pub(crate) fn doublings_of(&self, value: u64) -> u8
+        ensures { result ≡ specs.doublings self.now value }
+        ensures small { result ≤ 63 }
+    {
+        self.doublings(value) as u8
+    }
+
+    /// The number of a value's bucket.
+    #[inline(always)]
+    pub(crate) fn index(&self, value: u64) -> usize
+        ensures { result ≡ specs.index self.now value }
+    {
+        let doublings = self.doublings(value);
+        ((doublings as usize) << self.half) + (value >> (self.unit + doublings)) as usize
+    }
+
+    /// How many buckets there are up to the last one that is as wide as that of `value`.
+    pub(crate) fn bins(&self, value: u64) -> usize
+        ensures { result ≡ specs.bins self.now value }
+    {
+        (self.doublings(value) as usize + 2) << self.half
+    }
+
+    /// The lowest value of bucket `i`.
+    #[inline]
+    pub(crate) fn first(&self, i: usize) -> u64
+        requires { specs.first self.now i < 2 ^ 64 }
+        ensures { result ≡ specs.first self.now i }
+    {
+        let doubled = i >> self.half;
+        if doubled == 0 {
+            return (i as u64) << self.unit;
+        }
+        let half = 1 << self.half;
+        ((half + (i & (half - 1))) as u64) << (self.unit + (doubled - 1) as u32)
+    }
+
+    /// The highest value of bucket `i`.
+    #[inline]
+    pub(crate) fn last(&self, i: usize) -> u64
+        requires { specs.last self.now i < 2 ^ 64 }
+        ensures { result ≡ specs.last self.now i }
+    {
+        let first = self.first(i);
+        first + (self.width(first) - 1)
+    }
+
+    #[inline]
+    pub(crate) fn width(&self, value: u64) -> u64
+        ensures { result ≡ specs.width self.now value }
+    {
+        1 << (self.unit + self.doublings(value))
+    }
+
+    #[inline]
+    pub(crate) fn lowest(&self, value: u64) -> u64
+        ensures is { result ≡ specs.lowest self.now value }
+        ensures room { specs.lowest self.now value + specs.width self.now value ≤ 2 ^ 64 }
+    {
+        let shift = self.unit + self.doublings(value);
+        value >> shift << shift
+    }
+
+    #[inline]
+    pub(crate) fn highest(&self, value: u64) -> u64
+        ensures { result ≡ specs.highest self.now value }
+    {
+        self.lowest(value) + (self.width(value) - 1)
+    }
+
+    #[inline]
+    pub(crate) fn median(&self, value: u64) -> u64
+        ensures { result ≡ specs.median self.now value }
+    {
+        self.lowest(value) + self.width(value) / 2
+    }
+
+    #[inline]
+    pub(crate) fn next(&self, value: u64) -> u64
+        ensures { result ≡ specs.next self.now value }
+    {
+        self.lowest(value).saturating_add(self.width(value))
+    }
+}

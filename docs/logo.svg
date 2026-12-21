@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="hdrhistogram-rattle: the bars of a histogram, wider to the right, and a check mark, between brackets">
+  <rect width="128" height="128" rx="28" fill="#16213a"/>
+  <g fill="none" stroke="#4f6fa8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M26 34 H16 V94 H26"/>
+    <path d="M102 34 H112 V94 H102"/>
+  </g>
+  <g fill="#7fa7ff">
+    <rect x="32" y="64" width="6" height="28" rx="2"/>
+    <rect x="41" y="42" width="6" height="50" rx="2"/>
+    <rect x="50" y="56" width="12" height="36" rx="2"/>
+    <rect x="65" y="74" width="29" height="18" rx="2"/>
+  </g>
+  <path d="M66 50 L76 60 L94 39" fill="none" stroke="#5fe3a1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

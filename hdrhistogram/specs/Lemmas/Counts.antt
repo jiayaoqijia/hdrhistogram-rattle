@@ -1,0 +1,294 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Sums, places and the first and last bucket in use, of lists of counts.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Counts use
+    drained, first_used, last_used, one_more, or_first, position, poured, put, saturated, sum, top
+from Rattle.hdrhistogram.specs.Scales use Scale, first, index
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next
+from native.Bool use eqb, leb
+from native.List use
+    drop, drop-drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-drop, length-set, replicate, set, set-get_or,
+    set-set, set_comm, set_of_length-le, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Sums
+
+pub sum-append : (xs ys : List ℕ) → sum (xs ++ ys) ≡ sum xs + sum ys
+sum-append [] ys = omega only
+sum-append (x ∷ xs) ys = omega only (sum-append xs ys)
+
+pub sum-split : (n : ℕ) (xs : List ℕ) → sum (take n xs) + sum (drop n xs) ≡ sum xs
+sum-split zero xs = omega only
+sum-split (suc n) [] = refl
+sum-split (suc n) (x ∷ xs) = omega only (sum-split n xs)
+
+pub sum-replicate : (n : ℕ) → sum (replicate n 0) ≡ 0
+unfolding replicate
+sum-replicate zero = refl
+sum-replicate (suc n) = omega only (sum-replicate n)
+
+pub at_most_sum : (xs : List ℕ) (i : ℕ) → get_or xs i 0 ≤ sum xs
+at_most_sum [] i = omega only
+at_most_sum (x ∷ xs) zero = omega only
+at_most_sum (x ∷ xs) (suc i) = omega only (at_most_sum xs i)
+
+pub sum-set : (xs : List ℕ) (i n : ℕ) → i < length xs → sum (set xs i n) + get_or xs i 0 ≡ sum xs + n
+sum-set [] i n inside = absurd (omega only (inside))
+sum-set (x ∷ xs) zero n inside = omega only
+sum-set (x ∷ xs) (suc i) n inside = omega only (sum-set xs i n (omega only (inside)))
+
+pub put_some : (xs : List ℕ) (i n : ℕ) → put xs i (suc n) ≡ set xs i (saturated (get_or xs i 0 + suc n))
+put_some xs i n = let test : eqb (suc n) 0 ≡ false = grind only in rw test refl
+
+-- A sum that is to be saturated may be saturated before.
+pub sum-put : (xs : List ℕ) (i n : ℕ) → i < length xs → get_or xs i 0 ≤ top
+    → saturated (sum (put xs i n)) ≡ saturated (saturated (sum xs) + n)
+sum-put xs i zero inside small = omega only
+sum-put xs i (suc n) inside small =
+    omega only (ap sum (put_some xs i n), sum-set xs i (saturated (get_or xs i 0 + suc n)) inside, at_most_sum xs i, small)
+
+pub none_if_zero : (xs : List ℕ) → sum xs ≡ 0 → (i : ℕ) → get_or xs i 0 ≡ 0
+none_if_zero xs is i = omega only (at_most_sum xs i, is)
+
+-- ---- The place of the `k`th value
+
+pub position_inside : (k : ℕ) (xs : List ℕ) → k ≤ sum xs → 0 < k → position k xs < length xs
+position_inside k [] less more = absurd (omega only (less, more))
+position_inside k (n ∷ xs) less more =
+    let cases : (k ≤ n) ⊎ (n < k) = omega only in
+    elim cases [
+      | inl here ↦ let test : leb k n ≡ true = grind only (here) in rw test omega
+      | inr later ↦
+        let test : leb k n ≡ false = grind only (later) in
+        rw test (omega only (position_inside (k - n) xs (omega only (less, later)) (omega only (later))))
+    ]
+
+pub position_after : (n k : ℕ) (xs : List ℕ) → n ≤ length xs → sum (take n xs) < k
+    → position k xs ≡ n + position (k - sum (take n xs)) (drop n xs)
+position_after zero k xs _ _ = let same : k - 0 ≡ k = omega only in rw same (omega only)
+position_after (suc n) k [] inside _ = absurd (omega only (inside))
+position_after (suc n) k (x ∷ xs) inside less =
+    let test : leb k x ≡ false = grind only (less) in
+    let left : k - x - sum (take n xs) ≡ k - (x + sum (take n xs)) = omega only in
+    let rest = position_after n (k - x) xs (omega only (inside)) (omega only (less)) in
+    rw test (ap suc rest ∙ ap (λ j. suc (n + position j (drop n xs))) left ∙ omega only)
+
+pub position_here : (k n : ℕ) (xs : List ℕ) → k ≤ n → position k (n ∷ xs) ≡ 0
+position_here k n xs less = let test : leb k n ≡ true = grind only (less) in rw test refl
+
+-- Fewer than `k` values are before the bucket, and at least `k` up to it.
+pub position_is : (k : ℕ) (xs : List ℕ) → 0 < k → k ≤ sum xs
+    → (sum (take (position k xs) xs) < k) × (k ≤ sum (take (suc (position k xs)) xs))
+position_is k [] more less = absurd (omega only (less, more))
+position_is k (n ∷ xs) more less =
+    let cases : (k ≤ n) ⊎ (n < k) = omega only in
+    elim cases [
+      | inl here ↦
+        let test : leb k n ≡ true = grind only (here) in
+        rw test (omega only (more), omega only (here))
+      | inr later ↦
+        let test : leb k n ≡ false = grind only (later) in
+        let (one, two) = position_is (k - n) xs (omega only (later)) (omega only (less, later)) in
+        rw test (omega only (one, later), omega only (two, later))
+    ]
+
+pub position_used : (k : ℕ) (xs : List ℕ) → 0 < k → k ≤ sum xs → 0 < get_or xs (position k xs) 0
+position_used k [] more less = absurd (omega only (less, more))
+position_used k (n ∷ xs) more less =
+    let cases : (k ≤ n) ⊎ (n < k) = omega only in
+    elim cases [
+      | inl here ↦ let test : leb k n ≡ true = grind only (here) in rw test (omega only (more, here))
+      | inr later ↦
+        let test : leb k n ≡ false = grind only (later) in
+        rw test (position_used (k - n) xs (omega only (later)) (omega only (less, later)))
+    ]
+
+pub position_mono : (j k : ℕ) (xs : List ℕ) → j ≤ k → k ≤ sum xs → position j xs ≤ position k xs
+position_mono j k [] _ _ = omega only
+position_mono j k (n ∷ xs) less inside =
+    let cases : (j ≤ n) ⊎ ((n < j) × (n < k)) = omega only (less) in
+    elim cases [
+      | inl here ↦ let test : leb j n ≡ true = grind only (here) in rw test (omega only)
+      | inr later ↦
+        let one : leb j n ≡ false = grind only (later.0) in
+        let two : leb k n ≡ false = grind only (later.1) in
+        rw (one, two) (omega only (position_mono (j - n) (k - n) xs (omega only (less)) (omega only (inside, later.1))))
+    ]
+
+-- ---- The first and the last bucket in use
+
+pub first_none : (xs : List ℕ) → ((j : ℕ) → get_or xs j 0 ≡ 0) → first_used xs ≡ none
+first_none [] _ = refl
+first_none (x ∷ xs) all =
+    let test : eqb x 0 ≡ true = grind only (all 0) in
+    rw (test, first_none xs (λ j. all (suc j))) refl
+
+pub first_some : (xs : List ℕ) (i : ℕ) → ((j : ℕ) → j < i → get_or xs j 0 ≡ 0) → 0 < get_or xs i 0
+    → first_used xs ≡ some i
+first_some [] i _ more = absurd (omega only (more))
+first_some (x ∷ xs) zero _ more = let test : eqb x 0 ≡ false = grind only (more) in rw test refl
+first_some (x ∷ xs) (suc i) before more =
+    let test : eqb x 0 ≡ true = grind only (before 0 omega) in
+    rw (test, first_some xs i (λ j less. before (suc j) (omega only (less))) more) refl
+
+pub last_none : (xs : List ℕ) → ((j : ℕ) → get_or xs j 0 ≡ 0) → last_used xs ≡ none
+last_none [] _ = refl
+last_none (x ∷ xs) all =
+    let test : eqb x 0 ≡ true = grind only (all 0) in
+    rw (last_none xs (λ j. all (suc j)), test) refl
+
+pub last_some : (xs : List ℕ) (i : ℕ) → ((j : ℕ) → i < j → get_or xs j 0 ≡ 0) → 0 < get_or xs i 0
+    → last_used xs ≡ some i
+last_some [] i _ more = absurd (omega only (more))
+last_some (x ∷ xs) zero after more =
+    let test : eqb x 0 ≡ false = grind only (more) in
+    rw (last_none xs (λ j. after (suc j) (omega only)), test) refl
+last_some (x ∷ xs) (suc i) after more =
+    rw (last_some xs i (λ j less. after (suc j) (omega only (less))) more) refl
+
+abbrev pub AllEmpty : List ℕ → Type 0
+AllEmpty xs = (j : ℕ) → get_or xs j 0 ≡ 0
+
+abbrev pub IsFirst : List ℕ → ℕ → Type 0
+IsFirst xs i = (0 < get_or xs i 0) × ((j : ℕ) → j < i → get_or xs j 0 ≡ 0)
+
+abbrev pub IsLast : List ℕ → ℕ → Type 0
+IsLast xs i = (0 < get_or xs i 0) × ((j : ℕ) → i < j → get_or xs j 0 ≡ 0)
+
+cons_empty : (x : ℕ) (xs : List ℕ) → x ≡ 0 → AllEmpty xs → AllEmpty (x ∷ xs)
+cons_empty x xs is all zero = is
+cons_empty x xs is all (suc j) = all j
+
+cons_before : (x : ℕ) (xs : List ℕ) (i : ℕ) → x ≡ 0 → ((j : ℕ) → j < i → get_or xs j 0 ≡ 0)
+    → (j : ℕ) → j < suc i → get_or (x ∷ xs) j 0 ≡ 0
+cons_before x xs i is all zero _ = is
+cons_before x xs i is all (suc j) less = all j (omega only (less))
+
+cons_after : (x : ℕ) (xs : List ℕ) (i : ℕ) → ((j : ℕ) → i < j → get_or xs j 0 ≡ 0)
+    → (j : ℕ) → suc i < j → get_or (x ∷ xs) j 0 ≡ 0
+cons_after x xs i all zero less = absurd (omega only (less))
+cons_after x xs i all (suc j) less = all j (omega only (less))
+
+cons_only : (x : ℕ) (xs : List ℕ) → AllEmpty xs → (j : ℕ) → 0 < j → get_or (x ∷ xs) j 0 ≡ 0
+cons_only x xs all zero less = absurd (omega only (less))
+cons_only x xs all (suc j) less = all j
+
+pub first_or_none : (xs : List ℕ) → AllEmpty xs ⊎ ((i : ℕ) × IsFirst xs i)
+first_or_none [] = inl (λ j. refl)
+first_or_none (x ∷ xs) =
+    let sign : (x ≡ 0) ⊎ (0 < x) = omega only in
+    elim sign [
+      | inr more ↦ inr (0, (more, λ j less. absurd (omega only (less))))
+      | inl is ↦
+        elim (first_or_none xs) [
+          | inl all ↦ inl (cons_empty x xs is all)
+          | inr (i, (more, before)) ↦ inr (suc i, (more, cons_before x xs i is before))
+        ]
+    ]
+
+pub last_or_none : (xs : List ℕ) → AllEmpty xs ⊎ ((i : ℕ) × IsLast xs i)
+last_or_none [] = inl (λ j. refl)
+last_or_none (x ∷ xs) =
+    elim (last_or_none xs) [
+      | inr (i, (more, after)) ↦ inr (suc i, (more, cons_after x xs i after))
+      | inl all ↦
+        let sign : (x ≡ 0) ⊎ (0 < x) = omega only in
+        elim sign [
+          | inl is ↦ inl (cons_empty x xs is all)
+          | inr more ↦ inr (0, (more, cons_only x xs all))
+        ]
+    ]
+
+pub empty_sum : (xs : List ℕ) → AllEmpty xs → sum xs ≡ 0
+empty_sum [] _ = refl
+empty_sum (x ∷ xs) all = omega only (all 0, empty_sum xs (λ j. all (suc j)))
+
+-- ---- Steps of the loops
+
+pub sum_next : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → sum (drop i xs) ≡ x + sum (drop (i + 1) xs)
+sum_next xs i found = ap sum (drop_next xs i found)
+
+pub sum_eight : (xs : List ℕ) (i : ℕ) → sum (drop i xs) ≡ sum (take 8 (drop i xs)) + sum (drop (i + 8) xs)
+sum_eight xs i = sym (sum-split 8 (drop i xs)) ∙ ap (λ l. sum (take 8 (drop i xs)) + sum l) (drop-drop 8 i xs)
+
+pub sum_from : (xs : List ℕ) (i : ℕ) → sum (drop i xs) ≤ sum xs
+sum_from xs i = omega only (sum-split i xs)
+
+pub position_eight : (k : ℕ) (xs : List ℕ) (i : ℕ) → i + 8 ≤ length xs → sum (take 8 (drop i xs)) < k
+    → position k (drop i xs) ≡ 8 + position (k - sum (take 8 (drop i xs))) (drop (i + 8) xs)
+position_eight k xs i inside less =
+    position_after 8 k (drop i xs) (omega only (inside, length-drop i xs)) less
+    ∙ ap (λ l. 8 + position (k - sum (take 8 (drop i xs))) l) (drop-drop 8 i xs)
+
+pub position_next : (k : ℕ) (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → x < k
+    → position k (drop i xs) ≡ 1 + position (k - x) (drop (i + 1) xs)
+position_next k xs i {x} found less =
+    let test : leb k x ≡ false = grind only (less) in
+    ap (position k) (drop_next xs i found) ∙ (rw test (omega only))
+
+pub position_ends : (k : ℕ) (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → k ≤ x
+    → position k (drop i xs) ≡ 0
+position_ends k xs i {x} found less = ap (position k) (drop_next xs i found) ∙ position_here k x (drop (i + 1) xs) less
+
+pub element : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+element xs i {x} found =
+    let same : some (get_or xs i 0) ≡ some x = sym (get_elem?-eq-get_or xs 0 (at_bound xs i found)) ∙ found in
+    grind only (same)
+
+-- ---- `put`, and what `poured` and `drained` skip
+
+pub put_length : (xs : List ℕ) (i n : ℕ) → length (put xs i n) ≡ length xs
+put_length xs i zero = refl
+put_length xs i (suc n) = ap length (put_some xs i n) ∙ length-set xs i (saturated (get_or xs i 0 + suc n))
+
+pub put_same : (xs : List ℕ) (i n : ℕ) → i < length xs → get_or xs i 0 ≤ top
+    → get_or (put xs i n) i 0 ≡ saturated (get_or xs i 0 + n)
+put_same xs i zero inside small = omega only (small)
+put_same xs i (suc n) inside small =
+    ap (λ l. get_or l i 0) (put_some xs i n) ∙ get_or-set_same xs i (saturated (get_or xs i 0 + suc n)) 0 inside
+
+pub put_other : (xs : List ℕ) (i j n : ℕ) → i ≢ j → get_or (put xs i n) j 0 ≡ get_or xs j 0
+put_other xs i j zero other = refl
+put_other xs i j (suc n) other =
+    ap (λ l. get_or l j 0) (put_some xs i n) ∙ get_or-set-ne xs i j (saturated (get_or xs i 0 + suc n)) 0 other
+
+pub poured_length : (into from : Scale) (j : ℕ) (source xs : List ℕ)
+    → length (poured into from j source xs) ≡ length xs
+poured_length into from j [] xs = refl
+poured_length into from j (n ∷ rest) xs =
+    poured_length into from (suc j) rest (put xs (index into (first from j)) n)
+    ∙ put_length xs (index into (first from j)) n
+
+pub poured_next : (into from : Scale) (source xs : List ℕ) (j : ℕ) {n : ℕ} → get_elem? source j ≡ some n
+    → poured into from j (drop j source) xs
+      ≡ poured into from (j + 1) (drop (j + 1) source) (put xs (index into (first from j)) n)
+poured_next into from source xs j {n} found =
+    let next : suc j ≡ j + 1 = omega only in
+    ap (λ l. poured into from j l xs) (drop_next source j found)
+    ∙ ap (λ k. poured into from k (drop (j + 1) source) (put xs (index into (first from j)) n)) next
+
+pub drained_next : (into from : Scale) (source xs : List ℕ) (j : ℕ) {n : ℕ} → get_elem? source j ≡ some n
+    → let i = index into (first from j) in
+      drained into from j (drop j source) xs
+      ≡ cond (leb n (get_or xs i 0)) (drained into from (j + 1) (drop (j + 1) source) (set xs i (get_or xs i 0 - n))) none
+drained_next into from source xs j {n} found =
+    let i = index into (first from j) in
+    let next : suc j ≡ j + 1 = omega only in
+    ap (λ l. drained into from j l xs) (drop_next source j found)
+    ∙ ap (λ k. cond (leb n (get_or xs i 0)) (drained into from k (drop (j + 1) source) (set xs i (get_or xs i 0 - n))) none) next
+
+pub drained_none : (into from : Scale) (source xs : List ℕ) (j : ℕ) → get_elem? source j ≡ some 0
+    → drained into from j (drop j source) xs ≡ drained into from (j + 1) (drop (j + 1) source) xs
+drained_none into from source xs j found =
+    let i = index into (first from j) in
+    let test : leb 0 (get_or xs i 0) ≡ true = grind only in
+    let same : get_or xs i 0 - 0 ≡ get_or xs i 0 = omega only in
+    drained_next into from source xs j found ∙ (rw (test, same) refl)
+    ∙ ap (drained into from (j + 1) (drop (j + 1) source)) (set-get_or xs i 0)

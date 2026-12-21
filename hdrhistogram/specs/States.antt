@@ -1,0 +1,210 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a histogram is, and what each operation makes of it.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Counts use
+    drained, greatest_of, least_of, position, poured, put, saturated, sum, top, trimmed
+from Rattle.hdrhistogram.specs.Scales use Scale, doublings, first, highest, index, last, lowest, scale_for
+from Rattle.core.specs.Traits.Cmp use list_eq
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- `least` and `greatest` are the lowest and the highest value that was recorded since the last reset, as far as the
+-- buckets tell. `least` ignores bucket 0. If there is none, `least` is the largest u64 and `greatest` is 0.
+pub record State : Type 0 where
+  pub auto : Bool
+  pub low : ℕ
+  pub high : ℕ
+  pub digits : ℕ
+  pub counts : List ℕ
+  pub least : ℕ
+  pub greatest : ℕ
+
+abbrev pub state : (auto : Bool) (low high digits : ℕ) (counts : List ℕ) (least greatest : ℕ) → State
+state auto low high digits counts least greatest = record {
+  auto = auto;
+  low = low;
+  high = high;
+  digits = digits;
+  counts = counts;
+  least = least;
+  greatest = greatest;
+}
+
+abbrev pub scale : State → Scale
+scale h = scale_for h.low h.digits
+
+-- How many values are in it, or the largest u64 if there are more.
+abbrev pub total : State → ℕ
+total h = saturated (sum h.counts)
+
+-- With so many buckets there is one for `value`, and all buckets of its width are there.
+abbrev pub bins : Scale → ℕ → ℕ
+bins c value = (doublings c value + 2) * 2 ^ c.half
+
+abbrev pub empty : (low high digits : ℕ) → State
+empty low high digits = record {
+  auto = false;
+  low = low;
+  high = high;
+  digits = digits;
+  counts = replicate (bins (scale_for low digits) high) 0;
+  least = top;
+  greatest = 0;
+}
+
+abbrev pub with_auto : Bool → State → State
+with_auto enabled h = record h { auto = enabled; }
+
+abbrev pub fits : State → ℕ → Bool
+fits h value = ltb (index (scale h) value) (length h.counts)
+
+-- ---- Recording
+
+abbrev pub lowered : Scale → (least value : ℕ) → ℕ
+lowered c least value = cond (eqb (index c value) 0) least (min least (lowest c value))
+
+abbrev pub noted : State → (value n : ℕ) → State
+noted h value n = record h {
+  counts = put h.counts (index (scale h) value) n;
+  least = lowered (scale h) h.least value;
+  greatest = max h.greatest (highest (scale h) value);
+}
+
+abbrev pub recorded : State → (value n : ℕ) → State
+recorded h value n = cond (eqb n 0) h (noted h value n)
+
+-- With buckets up to that of `value`.
+abbrev pub grown : State → (value high : ℕ) → State
+grown h value high = record h {
+  high = high;
+  counts = h.counts ++ replicate (bins (scale h) value - length h.counts) 0;
+}
+
+abbrev pub accepts : State → ℕ → Bool
+accepts h value = fits h value || h.auto
+
+-- If it has to grow, the highest value is the highest one of the last bucket.
+abbrev pub with_room : State → ℕ → State
+with_room h value = cond (fits h value) h (grown h value (last (scale h) (bins (scale h) value - 1)))
+
+abbrev pub after_record : State → (value n : ℕ) → State
+after_record h value n = cond (accepts h value) (recorded (with_room h value) value n) h
+
+-- And of `value - interval * j` for each `j` from 1 to `steps`.
+abbrev pub filled : State → (value n interval steps : ℕ) → State
+filled h _ _ _ zero = h
+filled h value n interval (suc j) = recorded (filled h value n interval j) (value - interval * suc j) n
+
+-- All of these are at least `interval`.
+abbrev pub after_correct : State → (value n interval : ℕ) → State
+after_correct h value n interval =
+    cond (accepts h value) (filled (recorded (with_room h value) value n) value n interval (value / interval - 1)) h
+
+abbrev pub clamped : State → ℕ → ℕ
+clamped h value = cond (fits h value) value h.high
+
+abbrev pub cleared : State → State
+cleared h = record h { counts = replicate (length h.counts) 0; }
+
+abbrev pub reset : State → State
+reset h = record h { counts = replicate (length h.counts) 0; least = top; greatest = 0; }
+
+-- ---- Two histograms
+
+-- With other counts, and the lowest and highest value that these tell.
+abbrev pub measured : State → List ℕ → State
+measured h counts = record h {
+  counts = counts;
+  least = least_of (scale h) counts;
+  greatest = greatest_of (scale h) counts;
+}
+
+-- The largest value that is there for `add` and `subtract`: the lowest one of its bucket.
+abbrev pub peak : State → ℕ
+peak h = lowest (scale h) h.greatest
+
+abbrev pub accepts_all : State → State → Bool
+accepts_all h other = eqb (total other) 0 || accepts h (peak other)
+
+abbrev pub with_room_for : State → State → State
+with_room_for h other = cond (fits h (peak other)) h (grown h other.greatest other.greatest)
+
+abbrev pub added : State → State → State
+added h other =
+    let room = with_room_for h other in
+    cond (eqb (total other) 0) h (measured room (poured (scale h) (scale other) 0 other.counts room.counts))
+
+-- What is left if `drained` gives no counts is `h` itself.
+abbrev pub after_drain : State → Option (List ℕ) → State
+after_drain h none = h
+after_drain h (some counts) = measured h counts
+
+abbrev pub subtracted : State → State → State
+subtracted h other =
+    cond (eqb (total other) 0 || not (fits h (peak other))) h (
+      after_drain h (drained (scale h) (scale other) 0 other.counts h.counts))
+
+-- ---- Reading
+
+abbrev pub smallest : State → ℕ
+smallest h = cond (eqb (total h) 0 || ltb 0 (get_or h.counts 0 0)) 0 h.least
+
+-- The bucket of a value, or the last one if the value is beyond it.
+abbrev pub index_or_last : State → ℕ → ℕ
+index_or_last h value = min (index (scale h) value) (length h.counts - 1)
+
+abbrev pub count_at : State → ℕ → ℕ
+count_at h value = get_or h.counts (index_or_last h value) 0
+
+abbrev pub count_between : State → (low high : ℕ) → ℕ
+count_between h low high =
+    let start = index_or_last h low in
+    saturated (sum (take (index_or_last h high + 1 - start) (drop start h.counts)))
+
+abbrev pub count_up_to : State → ℕ → ℕ
+count_up_to h value = saturated (sum (take (index_or_last h value + 1) h.counts))
+
+-- The bucket of the `k`th value in order.
+abbrev pub bucket_of : State → ℕ → ℕ
+bucket_of h k = position k h.counts
+
+-- ---- Comparing
+
+-- Two are equal if they have the same digits and lowest value, the same least and greatest value, and the same counts.
+-- How many empty buckets there are at the end doesn't matter.
+abbrev pub key : State → List ℕ
+key h = h.digits ∷ h.low ∷ h.least ∷ h.greatest ∷ trimmed h.counts
+
+abbrev pub same : State → State → Bool
+same x y = list_eq eqb (key x) (key y)
+
+-- ---- What is always so
+
+-- `least` and `greatest` are what the counts tell. Only `clear` makes this false, and `reset` makes it true again.
+pub record Exact (h : State) : Type 0 where
+  pub least_is : h.least ≡ least_of (scale h) h.counts
+  pub greatest_is : h.greatest ≡ greatest_of (scale h) h.counts
+
+pub record Sound (h : State) : Type 0 where
+  pub some : 1 ≤ h.low
+  pub twice : 2 * h.low ≤ h.high
+  pub within : h.high ≤ top
+  pub few : h.digits ≤ 5
+  pub narrow : (scale h).unit + (scale h).half ≤ 62
+  pub covered : length h.counts ≡ bins (scale h) h.high
+  pub reached : index (scale h) h.greatest < length h.counts
+  pub greatest_ends : (h.greatest ≡ 0) ⊎ (h.greatest ≡ highest (scale h) h.greatest)
+  pub least_starts : (h.least ≡ top) ⊎ (h.least ≡ lowest (scale h) h.least)
+  pub none_above : (i : ℕ) → 0 < get_or h.counts i 0 → i ≤ index (scale h) h.greatest
+  pub none_below : (i : ℕ) → 0 < get_or h.counts (suc i) 0 → h.least ≤ first (scale h) (suc i)
+
+abbrev pub Kept : State → State → Type 0
+Kept old new = Exact old → Exact new

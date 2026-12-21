@@ -1,0 +1,358 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The least and the greatest value are what the counts tell, after each operation but `clear`.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Answers use value_at_quantile
+from Rattle.hdrhistogram.specs.Counts use
+    after_first, first_used, greatest_of, drained, highest_of, last_used, least_of, lowest_of, one_more, or_first, position, poured, put,
+    saturated, sum, top
+from Rattle.hdrhistogram.specs.Floats use float
+from Rattle.hdrhistogram.specs.Lemmas.Counts use last_none, none_if_zero, position_is, put_some
+from Rattle.hdrhistogram.specs.Lemmas.Recorded use Holds, below, below_all, quantile_law
+from Rattle.hdrhistogram.specs.Lemmas.Scales use first-zero, first_mono, first_rises, highest_is, index_first, index_in, lowest_is
+from Rattle.hdrhistogram.specs.Lemmas.States use last_ends, room_index
+from Rattle.hdrhistogram.specs.Scales use Scale, first, highest, index, last, lowest
+from Rattle.hdrhistogram.specs.States use
+    Exact, State, accepts, accepts_all, added, after_drain, after_record, bins, empty, fits, grown, measured, noted, peak,
+    recorded, reset, scale, smallest, subtracted, total, with_room,
+    with_room_for
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The last and the first bucket in use, after more in one
+
+later : Option ℕ → ℕ → ℕ
+later none i = i
+later (some j) i = max i j
+
+earlier : Option ℕ → ℕ → ℕ
+earlier none i = i
+earlier (some j) i = min i j
+
+put_there : (x : ℕ) (rest : List ℕ) (i m : ℕ) → put (x ∷ rest) (suc i) m ≡ x ∷ put rest i m
+put_there x rest i zero = refl
+put_there x rest i (suc m) = put_some (x ∷ rest) (suc i) m ∙ ap (λ l. x ∷ l) (sym (put_some rest i m))
+
+last_here : (x more : ℕ) (l : Option ℕ) → 0 < more → or_first more l ≡ some (later (or_first x l) 0)
+unfolding later
+last_here x more (some j) _ = ap some (omega only)
+last_here x more none some_more =
+    let test : eqb more 0 ≡ false = grind only (some_more) in
+    let cases : (x ≡ 0) ⊎ (0 < x) = omega only in
+    elim cases [
+      | inl is ↦ let empty_here : eqb x 0 ≡ true = grind only (is) in rw (test, empty_here) refl
+      | inr used ↦ let used_here : eqb x 0 ≡ false = grind only (used) in rw (test, used_here) refl
+    ]
+
+last_there : (x i : ℕ) (l : Option ℕ) → some (suc (later l i)) ≡ some (later (or_first x l) (suc i))
+unfolding later
+last_there x i (some j) = ap some (omega only)
+last_there x i none =
+    let cases : (x ≡ 0) ⊎ (0 < x) = omega only in
+    elim cases [
+      | inl is ↦ let empty_here : eqb x 0 ≡ true = grind only (is) in rw empty_here refl
+      | inr used ↦ let used_here : eqb x 0 ≡ false = grind only (used) in rw used_here (ap some (omega only))
+    ]
+
+last_put : (xs : List ℕ) (i m : ℕ) → i < length xs → last_used (put xs i (suc m)) ≡ some (later (last_used xs) i)
+last_put [] i m inside = absurd (omega only (inside))
+last_put (x ∷ rest) zero m inside =
+    ap last_used (put_some (x ∷ rest) 0 m) ∙ last_here x (saturated (x + suc m)) (last_used rest) (omega only)
+last_put (x ∷ rest) (suc i) m inside =
+    ap last_used (put_there x rest i (suc m)) ∙ ap (or_first x) (last_put rest i m (omega only (inside)))
+    ∙ last_there x i (last_used rest)
+
+first_there : (x i : ℕ) (l : Option ℕ)
+    → cond (eqb x 0) (one_more (some (earlier l i))) (some 0) ≡ some (earlier (cond (eqb x 0) (one_more l) (some 0)) (suc i))
+unfolding earlier
+first_there x i l =
+    let cases : (x ≡ 0) ⊎ (0 < x) = omega only in
+    elim cases [
+      | inl is ↦ let empty_here : eqb x 0 ≡ true = grind only (is) in rw empty_here (go l)
+      | inr used ↦ let used_here : eqb x 0 ≡ false = grind only (used) in rw used_here (ap some (omega only))
+    ]
+  where
+    go : (l : Option ℕ) → some (suc (earlier l i)) ≡ some (earlier (one_more l) (suc i))
+    go none = refl
+    go (some j) = ap some (omega only)
+
+first_put : (xs : List ℕ) (i m : ℕ) → i < length xs → first_used (put xs i (suc m)) ≡ some (earlier (first_used xs) i)
+unfolding earlier
+first_put [] i m inside = absurd (omega only (inside))
+first_put (x ∷ rest) zero m inside =
+    let test : eqb (saturated (x + suc m)) 0 ≡ false = grind only in
+    ap first_used (put_some (x ∷ rest) 0 m) ∙ (rw test (at_start (first_used (x ∷ rest))))
+  where
+    at_start : (l : Option ℕ) → some 0 ≡ some (earlier l 0)
+    at_start none = refl
+    at_start (some j) = ap some (omega only)
+first_put (x ∷ rest) (suc i) m inside =
+    ap first_used (put_there x rest i (suc m))
+    ∙ ap (λ l. cond (eqb x 0) (one_more l) (some 0)) (first_put rest i m (omega only (inside)))
+    ∙ first_there x i (first_used rest)
+
+-- ---- `record`
+
+highest_later : (c : Scale) (l : Option ℕ) (i : ℕ) → max (highest_of c l) (last c i) ≡ last c (later l i)
+unfolding later
+highest_later c none i = omega only
+highest_later c (some j) i =
+    let cases : (i ≤ j) ⊎ (j < i) = omega only in
+    elim cases [
+      | inl le ↦
+        let which : max i j ≡ j = omega only (le) in
+        rw which (omega only (first_mono c (i + 1) (j + 1) (omega only (le))))
+      | inr gt ↦
+        let which : max i j ≡ i = omega only (gt) in
+        rw which (omega only (first_mono c (j + 1) (i + 1) (omega only (gt))))
+    ]
+
+lowest_earlier : (c : Scale) (l : Option ℕ) (i : ℕ) → first c (suc i) ≤ top
+    → min (lowest_of c (one_more l)) (first c (suc i)) ≡ first c (suc (earlier l i))
+unfolding earlier
+lowest_earlier c none i small = omega only (small)
+lowest_earlier c (some j) i small =
+    let cases : (i ≤ j) ⊎ (j < i) = omega only in
+    elim cases [
+      | inl le ↦
+        let which : min i j ≡ i = omega only (le) in
+        rw which (omega only (first_mono c (suc i) (suc j) (omega only (le))))
+      | inr gt ↦
+        let which : min i j ≡ j = omega only (gt) in
+        rw which (omega only (first_mono c (suc j) (suc i) (omega only (gt))))
+    ]
+
+after_put_first : (xs : List ℕ) (m : ℕ) → 0 < length xs → after_first (put xs 0 (suc m)) ≡ after_first xs
+after_put_first [] m inside = absurd (omega only (inside))
+after_put_first (x ∷ rest) m inside = ap after_first (put_some (x ∷ rest) 0 m)
+
+lowest_put : (c : Scale) (xs : List ℕ) (i m : ℕ) → suc i < length xs → first c (suc i) ≤ top
+    → min (lowest_of c (after_first xs)) (first c (suc i)) ≡ lowest_of c (after_first (put xs (suc i) (suc m)))
+lowest_put c [] i m inside small = absurd (omega only (inside))
+lowest_put c (x ∷ rest) i m inside small =
+    lowest_earlier c (first_used rest) i small
+    ∙ ap (λ l. lowest_of c (one_more l)) (sym (first_put rest i m (omega only (inside))))
+    ∙ ap (λ l. lowest_of c (after_first l)) (sym (put_there x rest i (suc m)))
+
+least_put : (c : Scale) (xs : List ℕ) (v m i : ℕ) → index c v ≡ i → i < length xs → v ≤ top
+    → cond (eqb i 0) (least_of c xs) (min (least_of c xs) (lowest c v)) ≡ least_of c (put xs i (suc m))
+least_put c xs v m zero is inside small = ap (lowest_of c) (sym (after_put_first xs m inside))
+least_put c xs v m (suc i) is inside small =
+    let start : lowest c v ≡ first c (suc i) = lowest_is c v ∙ ap (first c) is in
+    let test : eqb (suc i) 0 ≡ false = grind only in
+    let up_to : first c (suc i) ≤ v = subst (λ n. first c n ≤ v) is (index_in c v).0 in
+    rw (test, start) (lowest_put c xs i m inside (omega only (up_to, small)))
+
+noted_exact : (h : State) (v n : ℕ) → Exact h → v ≤ top → index (scale h) v < length h.counts → Exact (noted h v (suc n))
+noted_exact h v n exact small inside =
+    let c = scale h in
+    let i = index (scale h) v in
+    record {
+      least_is =
+        ap (λ l. cond (eqb i 0) l (min l (lowest c v))) exact.least_is
+        ∙ least_put c h.counts v n i refl inside small;
+      greatest_is =
+        ap (λ g. max g (highest c v)) exact.greatest_is ∙ ap (max (greatest_of c h.counts)) (highest_is c v)
+        ∙ highest_later c (last_used h.counts) i ∙ ap (highest_of c) (sym (last_put h.counts i n inside));
+    }
+
+pub recorded_exact : (h : State) (v n : ℕ) → Exact h → v ≤ top → index (scale h) v < length h.counts → Exact (recorded h v n)
+recorded_exact h v zero exact small inside = exact
+recorded_exact h v (suc n) exact small inside =
+    let test : eqb (suc n) 0 ≡ false = grind only in
+    subst (λ b. Exact (cond b h (noted h v (suc n)))) (sym test) (noted_exact h v n exact small inside)
+
+-- ---- More empty buckets change neither
+
+last_zeros : (more : ℕ) → last_used (replicate more 0) ≡ none
+unfolding replicate
+last_zeros zero = refl
+last_zeros (suc more) = ap (or_first 0) (last_zeros more)
+
+first_zeros : (more : ℕ) → first_used (replicate more 0) ≡ none
+unfolding replicate
+first_zeros zero = refl
+first_zeros (suc more) = ap one_more (first_zeros more)
+
+last_padded : (xs : List ℕ) (more : ℕ) → last_used (xs ++ replicate more 0) ≡ last_used xs
+last_padded [] more = last_zeros more
+last_padded (x ∷ xs) more = ap (or_first x) (last_padded xs more)
+
+first_padded : (xs : List ℕ) (more : ℕ) → first_used (xs ++ replicate more 0) ≡ first_used xs
+first_padded [] more = first_zeros more
+first_padded (x ∷ xs) more = ap (λ l. cond (eqb x 0) (one_more l) (some 0)) (first_padded xs more)
+
+after_zeros : (more : ℕ) → after_first (replicate more 0) ≡ none
+unfolding replicate
+after_zeros zero = refl
+after_zeros (suc more) = ap one_more (first_zeros more)
+
+after_padded : (xs : List ℕ) (more : ℕ) → after_first (xs ++ replicate more 0) ≡ after_first xs
+after_padded [] more = after_zeros more
+after_padded (x ∷ xs) more = ap one_more (first_padded xs more)
+
+pub empty_exact : (low high digits : ℕ) → Exact (empty low high digits)
+empty_exact low high digits =
+    let count = bins (scale (empty low high digits)) high in
+    record {
+      least_is = ap (lowest_of (scale (empty low high digits))) (sym (after_padded [] count));
+      greatest_is = ap (highest_of (scale (empty low high digits))) (sym (last_zeros count));
+    }
+
+pub reset_exact : (h : State) → Exact (reset h)
+reset_exact h = record {
+  least_is = ap (lowest_of (scale h)) (sym (after_padded [] (length h.counts)));
+  greatest_is = ap (highest_of (scale h)) (sym (last_zeros (length h.counts)));
+}
+
+pub grown_exact : (h : State) (v high : ℕ) → Exact h → Exact (grown h v high)
+grown_exact h v high exact =
+    let more = bins (scale h) v - length h.counts in
+    record {
+      least_is = exact.least_is ∙ ap (lowest_of (scale h)) (sym (after_padded h.counts more));
+      greatest_is = exact.greatest_is ∙ ap (highest_of (scale h)) (sym (last_padded h.counts more));
+    }
+
+pub after_record_exact : (h : State) (v n : ℕ) → Exact h → v ≤ top → Exact (after_record h v n)
+after_record_exact h v n exact small = go (accepts h v)
+  where
+    roomy : (b : Bool) → Exact (cond b h (grown h v (last (scale h) (bins (scale h) v - 1))))
+    roomy true = exact
+    roomy false = grown_exact h v (last (scale h) (bins (scale h) v - 1)) exact
+
+    go : (b : Bool) → Exact (cond b (recorded (with_room h v) v n) h)
+    go true =
+        let room = room_index h v in
+        recorded_exact (with_room h v) v n (roomy (fits h v)) small
+          (subst (λ c. index c v < length (with_room h v).counts) (sym room.1) room.0)
+    go false = exact
+
+measured_exact : (h : State) (xs : List ℕ) → Exact (measured h xs)
+measured_exact h xs = record { least_is = refl; greatest_is = refl; }
+
+either : (P : State → Type 0) (b : Bool) (x y : State) → P x → P y → P (cond b x y)
+either P true x y p q = p
+either P false x y p q = q
+
+pub added_exact : (h g : State) → Exact h → Exact (added h g)
+added_exact h g exact = 
+    let r = with_room_for h g in
+    let xs = poured (scale h) (scale g) 0 g.counts (with_room_for h g).counts in
+    either Exact (eqb (total g) 0) h (measured r xs) exact (measured_exact r xs)
+
+pub subtracted_exact : (h g : State) → Exact h → Exact (subtracted h g)
+subtracted_exact h g exact =
+    let left = drained (scale h) (scale g) 0 g.counts h.counts in
+    either Exact (eqb (total g) 0 || not (fits h (peak g))) h (after_drain h left) exact (after left)
+  where
+    after : (left : Option (List ℕ)) → Exact (after_drain h left)
+    after none = exact
+    after (some xs) = measured_exact h xs
+
+-- ---- What `max` and `min` mean
+
+last_position : (xs : List ℕ) → 0 < sum xs → last_used xs ≡ some (position (sum xs) xs)
+last_position [] more = absurd (omega only (more))
+last_position (x ∷ xs) more =
+    let cases : (sum xs ≡ 0) ⊎ (0 < sum xs) = omega only in
+    elim cases [
+      | inl none_there ↦
+        let test : leb (x + sum xs) x ≡ true = grind only (none_there) in
+        let used : eqb x 0 ≡ false = grind only (none_there, more) in
+        rw (last_none xs (none_if_zero xs none_there), test, used) refl
+      | inr some_there ↦
+        let test : leb (x + sum xs) x ≡ false = grind only (some_there) in
+        let rest : x + sum xs - x ≡ sum xs = omega only in
+        rw (last_position xs some_there, test, rest) refl
+    ]
+
+first_position : (xs : List ℕ) → 0 < sum xs → first_used xs ≡ some (position 1 xs)
+first_position [] more = absurd (omega only (more))
+first_position (x ∷ xs) more =
+    let cases : (x ≡ 0) ⊎ (0 < x) = omega only in
+    elim cases [
+      | inl is ↦
+        let test : leb 1 x ≡ false = grind only (is) in
+        let empty_here : eqb x 0 ≡ true = grind only (is) in
+        let one : 1 - x ≡ 1 = omega only (is) in
+        rw (first_position xs (omega only (is, more)), test, empty_here, one) refl
+      | inr used ↦
+        let test : leb 1 x ≡ true = grind only (used) in
+        let used_here : eqb x 0 ≡ false = grind only (used) in
+        rw (test, used_here) refl
+    ]
+
+-- `max` is the value at quantile 1.
+pub max_at_one : (h : State) → Exact h → 0 < sum h.counts → sum h.counts ≤ top → value_at_quantile h (float 1) ≡ h.greatest
+max_at_one h exact more small =
+    let test : eqb (total h) 0 ≡ false = grind only (more) in
+    let all : total h ≡ sum h.counts = omega only (small) in
+    rw test (ap (λ n. last (scale h) (position n h.counts)) all
+      ∙ ap (highest_of (scale h)) (sym (last_position h.counts more)) ∙ sym exact.greatest_is)
+
+-- No value is above `max`, and one at least is equivalent to it.
+pub max_law : (h : State) (vs : List ℕ) → Exact h → Holds h vs → 0 < length vs
+    → (below (h.greatest + 1) vs ≡ length vs) × (below (lowest (scale h) h.greatest) vs < length vs)
+max_law h vs exact holds more =
+    let c = scale h in
+    let xs = h.counts in
+    let there : 0 < sum xs = omega only (holds.all, more) in
+    let i = position (sum xs) h.counts in
+    let is : h.greatest ≡ last c i = exact.greatest_is ∙ ap (highest_of (scale h)) (last_position h.counts there) in
+    let found = position_is (sum xs) xs there (omega only) in
+    let next : suc i ≡ i + 1 = omega only in
+    let high : first c (suc i) ≡ h.greatest + 1 = omega only (is, ap (first c) next, first_rises c i) in
+    let low : lowest c h.greatest ≡ first c i =
+      lowest_is c h.greatest ∙ ap (λ v. first c (index c v)) is ∙ ap (first c) (last_ends c i).1 in
+    let upto : below (h.greatest + 1) vs ≡ sum (take (suc i) xs) = ap (λ x. below x vs) (sym high) ∙ sym (holds.upto (suc i)) in
+    let under : below (lowest c h.greatest) vs ≡ sum (take i xs) = ap (λ x. below x vs) low ∙ sym (holds.upto i) in
+    ( omega only (upto, found.1, holds.all, below_all (h.greatest + 1) vs), omega only (under, found.0, holds.all) )
+
+-- No value is below `min`, and one at least is equivalent to it.
+smallest_is : (h : State) → Exact h → 0 < sum h.counts → smallest h ≡ first (scale h) (position 1 h.counts)
+smallest_is h exact more = go h.counts exact.least_is more
+  where
+    go : (xs : List ℕ) → h.least ≡ least_of (scale h) xs → 0 < sum xs
+        → cond (eqb (saturated (sum xs)) 0 || ltb 0 (get_or xs 0 0)) 0 h.least ≡ first (scale h) (position 1 xs)
+    go [] _ more = absurd (omega only (more))
+    go (x ∷ xs) is more =
+        let c = scale h in
+        let some_there : eqb (saturated (x + sum xs)) 0 ≡ false = grind only (more) in
+        let cases : (x ≡ 0) ⊎ (0 < x) = omega only in
+        elim cases [
+          | inl none_here ↦
+            let test : leb 1 x ≡ false = grind only (none_here) in
+            let one : 1 - x ≡ 1 = omega only (none_here) in
+            let found = first_position xs (omega only (none_here, more)) in
+            rw (some_there, test, one) (is ∙ ap (λ l. lowest_of c (one_more l)) found)
+          | inr used ↦
+            let test : leb 1 x ≡ true = grind only (used) in
+            rw (some_there, test) (sym (first-zero c))
+        ]
+
+pub min_law : (h : State) (vs : List ℕ) → Exact h → Holds h vs → 0 < length vs
+    → (below (smallest h) vs ≡ 0) × (0 < below (highest (scale h) (smallest h) + 1) vs)
+min_law h vs exact holds more =
+    let c = scale h in
+    let xs = h.counts in
+    let there : 0 < sum xs = omega only (holds.all, more) in
+    let i = position 1 h.counts in
+    let is : smallest h ≡ first c i = smallest_is h exact there in
+    let found = position_is 1 xs omega (omega only (there)) in
+    let next : suc i ≡ i + 1 = omega only in
+    let at : index c (smallest h) ≡ i = ap (index c) is ∙ index_first c i in
+    let high : first c (suc i) ≡ highest c (smallest h) + 1 =
+      omega only (highest_is c (smallest h), ap (last c) at, ap (first c) next, first_rises c i) in
+    let upto : below (highest c (smallest h) + 1) vs ≡ sum (take (suc i) xs) =
+      ap (λ x. below x vs) (sym high) ∙ sym (holds.upto (suc i)) in
+    let under : below (smallest h) vs ≡ sum (take i xs) = ap (λ x. below x vs) is ∙ sym (holds.upto i) in
+    ( omega only (under, found.0), omega only (upto, found.1) )
+
+

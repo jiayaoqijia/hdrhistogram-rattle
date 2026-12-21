@@ -1,0 +1,596 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Each operation keeps what is always so of a histogram, and mostly keeps `least` and `greatest` exact.
+
+from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.hdrhistogram.specs.Counts use
+    Reaches, after_first, drained, first_used, greatest_of, highest_of, last_used, least_of, lowest_of, one_more,
+    poured, put, saturated, sum, top
+from Rattle.hdrhistogram.specs.Scales use Scale, doublings, first, highest, index, last, lowest, scale_for, width
+from Rattle.hdrhistogram.specs.States use
+    Exact, Kept, Sound, State, accepts, added, bins, cleared, empty, filled, fits, grown, lowered, measured, noted, peak,
+    recorded, reset, scale, total, with_auto, with_room, with_room_for
+from Rattle.hdrhistogram.specs.Lemmas.Counts use
+    AllEmpty, IsFirst, IsLast, empty_sum, first_none, first_or_none, first_some, last_none, last_or_none, last_some,
+    none_if_zero, poured_length, put_length, put_other, put_same
+from Rattle.hdrhistogram.specs.Lemmas.Numbers use end_fits, few_doublings, first_at, index_below
+from Rattle.hdrhistogram.specs.Lemmas.Scales use
+    At, Parts, at_doublings, first-zero, first_mono, first_next, first_of, first_rises, highest_is, index_first,
+    index_in, index_is, index_mono, joined, lowest_is, next_part
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from native.Bits use log2_self-le, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, get_or, get_or-append, get_or-append_right, get_or-eq_default, get_or-replicate, length, length-append,
+    length-replicate, replicate
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Buckets in use
+
+some_same : {a b : ℕ} → some a ≡ some b → a ≡ b
+some_same is = cc only (is)
+
+pub last_at : (xs : List ℕ) (i : ℕ) → last_used xs ≡ some i → IsLast xs i
+last_at xs i is =
+    elim (last_or_none xs) [
+      | inl all ↦ absurd (let clash : none ≡ some i = sym (last_none xs all) ∙ is in cc only (clash))
+      | inr (j, (more, after)) ↦
+        subst (IsLast xs) (some_same (sym (last_some xs j after more) ∙ is)) (more, after)
+    ]
+
+pub first_at_used : (xs : List ℕ) (i : ℕ) → first_used xs ≡ some i → IsFirst xs i
+first_at_used xs i is =
+    elim (first_or_none xs) [
+      | inl all ↦ absurd (let clash : none ≡ some i = sym (first_none xs all) ∙ is in cc only (clash))
+      | inr (j, (more, before)) ↦
+        subst (IsFirst xs) (some_same (sym (first_some xs j before more) ∙ is)) (more, before)
+    ]
+
+pub used_inside : (xs : List ℕ) (i : ℕ) → 0 < get_or xs i 0 → i < length xs
+used_inside xs i more =
+    let cases : (i < length xs) ⊎ (length xs ≤ i) = omega only in
+    elim cases [
+      | inl is ↦ is
+      | inr past ↦ absurd (omega only (more, get_or-eq_default xs 0 past))
+    ]
+
+zeros : (n i : ℕ) → get_or {A = ℕ} (replicate n 0) i 0 ≡ 0
+zeros n i =
+    let cases : (i < n) ⊎ (n ≤ i) = omega only in
+    elim cases [
+      | inl inside ↦ get_or-replicate {A = ℕ} 0 0 n inside
+      | inr past ↦ get_or-eq_default {A = ℕ} (replicate n 0) 0 (omega only (past, length-replicate {A = ℕ} n 0))
+    ]
+
+index_zero : (c : Scale) → index c 0 ≡ 0
+index_zero c = ap (index c) (sym (first-zero c)) ∙ index_first c 0
+
+-- A value in a later bucket is larger.
+higher : (c : Scale) (v w : ℕ) → index c v < index c w → v < w
+higher c v w less =
+    let cases : (v < w) ⊎ (w ≤ v) = omega only in
+    elim cases [ inl is ↦ is | inr back ↦ absurd (omega only (less, index_mono c w v back)) ]
+
+-- ---- The last buckets
+
+mod _ (c : Scale) (v : ℕ) where
+  end_parts : Parts c (bins c v) (doublings c v + 1) (2 ^ c.half)
+  end_parts = record {
+    whole = omega only;
+    small = omega only (two-pow-pos c.half);
+    large = inr (omega only);
+  }
+
+  last_parts : Parts c (bins c v - 1) (doublings c v) (2 * 2 ^ c.half - 1)
+  last_parts = record {
+    whole = omega only (two-pow-pos c.half);
+    small = omega only (two-pow-pos c.half);
+    large = inr (omega only (two-pow-pos c.half));
+  }
+
+  -- All buckets together end within 64 bits.
+  pub bins_end : c.unit + c.half ≤ 62 → v < 2 ^ 64 → first c (bins c v) ≤ 2 ^ 64
+  bins_end narrow small =
+      let few = few_doublings c v narrow small in
+      omega only (first_of c (bins c v) (doublings c v + 1) (2 ^ c.half) end_parts, joined c (doublings c v + 1),
+        two-pow-le-two-pow (c.unit + c.half + (doublings c v + 1)) 64 (omega only (few)))
+
+  pub last_next : bins c v - 1 + 1 ≡ bins c v
+  last_next = omega only (two-pow-pos c.half)
+
+  pub last_index : index c (last c (bins c v - 1)) ≡ bins c v - 1
+  last_index =
+      let i = bins c v - 1 in
+      let next : bins c v - 1 + 1 ≡ suc (bins c v - 1) = omega only in
+      let rises = first_rises c (bins c v - 1) in
+      let is : last c (bins c v - 1) ≡ first c (suc (bins c v - 1)) - 1 = ap (λ j. first c j - 1) next in
+      index_is c (last c (bins c v - 1)) (bins c v - 1) (omega only (is, rises)) (omega only (is, rises))
+
+  -- The highest value of the last bucket has the same number of buckets.
+  pub bins_last : bins c (last c (bins c v - 1)) ≡ bins c v
+  bins_last =
+      let s = 2 * 2 ^ c.half - 1 in
+      let i = bins c v - 1 in
+      let next : bins c v - 1 + 1 ≡ suc (bins c v - 1) = omega only in
+      let is : last c (bins c v - 1) ≡ first c (suc (bins c v - 1)) - 1 = ap (λ j. first c j - 1) next in
+      let rises = first_rises c (bins c v - 1) in
+      let one = first_of c (bins c v - 1) (doublings c v) (2 * 2 ^ c.half - 1) last_parts in
+      let two = next_part c (bins c v - 1) (doublings c v) (2 * 2 ^ c.half - 1) last_parts in
+      let at : At c (last c (bins c v - 1)) (doublings c v) (2 * 2 ^ c.half - 1) = record {
+        low = omega only (is, rises, one);
+        high = omega only (is, rises, two);
+        small = last_parts.small;
+        large = last_parts.large;
+      } in
+      ap (λ k. (k + 2) * 2 ^ c.half) (at_doublings c (last c (bins c v - 1)) (doublings c v) (2 * 2 ^ c.half - 1) at)
+
+pub index_bins : (c : Scale) (v : ℕ) → index c v < bins c v
+index_bins = index_below
+
+-- ---- Ends of a value's bucket
+
+mod _ (c : Scale) where
+  pub index_highest : (v : ℕ) → index c (highest c v) ≡ index c v
+  index_highest v =
+      let some_wide : 0 < width c v = two-pow-pos (c.unit + doublings c v) in
+      let start = lowest_is c v in
+      let end = first_next c v in
+      index_is c (highest c v) (index c v) (omega only (start)) (omega only (end, some_wide))
+
+  pub index_lowest : (v : ℕ) → index c (lowest c v) ≡ index c v
+  index_lowest v = ap (index c) (lowest_is c v) ∙ index_first c (index c v)
+
+  pub highest_same : (v w : ℕ) → index c v ≡ index c w → highest c v ≡ highest c w
+  highest_same v w same = highest_is c v ∙ ap (last c) same ∙ sym (highest_is c w)
+
+  pub lowest_same : (v w : ℕ) → index c v ≡ index c w → lowest c v ≡ lowest c w
+  lowest_same v w same = lowest_is c v ∙ ap (first c) same ∙ sym (lowest_is c w)
+
+  pub value_between : (v : ℕ) → (lowest c v ≤ v) × (v ≤ highest c v)
+  value_between v =
+      let (one, two) = index_in c v in
+      (omega only (one, lowest_is c v), omega only (two, first_next c v))
+
+  pub highest_mono : (v w : ℕ) → index c v ≤ index c w → highest c v ≤ highest c w
+  highest_mono v w less =
+      let one = first_mono c (suc (index c v)) (suc (index c w)) (omega only (less)) in
+      omega only (first_next c v, first_next c w, one)
+
+  pub lowest_mono : (v w : ℕ) → index c v ≤ index c w → lowest c v ≤ lowest c w
+  lowest_mono v w less = omega only (lowest_is c v, lowest_is c w, first_mono c (index c v) (index c w) less)
+
+  pub last_ends : (i : ℕ) → highest c (last c i) ≡ last c i × index c (last c i) ≡ i
+  last_ends i =
+      let next : i + 1 ≡ suc i = omega only in
+      let is : last c i ≡ first c (suc i) - 1 = ap (λ j. first c j - 1) next in
+      let rises = first_rises c i in
+      let at = index_is c (last c i) i (omega only (is, rises)) (omega only (is, rises)) in
+      (highest_is c (last c i) ∙ ap (last c) at, at)
+
+  -- What `record` does with the greatest and the least value
+  pub greatest_step : (g v : ℕ) → (g ≡ 0) ⊎ (g ≡ highest c g) → (g ≤ v → highest c v ≡ max g (highest c v))
+      × (v < g → g ≡ max g (highest c v))
+  greatest_step g v ends =
+      let (_, up) = value_between v in
+      ( (λ less. omega only (less, up))
+      , (λ less.
+          elim ends [
+            | inl none_yet ↦ absurd (omega only (less, none_yet))
+            | inr is ↦ omega only (is, highest_mono v g (index_mono c v g (omega only (less))))
+          ]) )
+
+  pub least_step : (l v : ℕ) → v ≤ top → (l ≡ top) ⊎ (l ≡ lowest c l) → (v ≤ l → lowest c v ≡ min l (lowest c v))
+      × (l < v → l ≡ min l (lowest c v))
+  least_step l v small starts =
+      let (down, _) = value_between v in
+      ( (λ less. omega only (less, down))
+      , (λ less.
+          elim starts [
+            | inl none_yet ↦ absurd (omega only (less, none_yet, small))
+            | inr is ↦ omega only (is, lowest_mono l v (index_mono c l v (omega only (less))))
+          ]) )
+
+-- ---- What is always so
+
+mod _ (h : State) (sound : Sound h) where
+  pub ends_fit : first (scale h) (length h.counts) ≤ 2 ^ 64
+  ends_fit = rw sound.covered (bins_end (scale h) h.high sound.narrow (omega only (sound.within)))
+
+  pub bucket_fits : (i : ℕ) → i < length h.counts → (first (scale h) i < 2 ^ 64) × (last (scale h) i < 2 ^ 64)
+  bucket_fits i inside =
+      let next : i + 1 ≡ suc i = omega only in
+      let is : last (scale h) i ≡ first (scale h) (suc i) - 1 = ap (λ j. first (scale h) j - 1) next in
+      let more = first_mono (scale h) (suc i) (length h.counts) inside in
+      let rises = first_rises (scale h) i in
+      (omega only (ends_fit, more, rises), omega only (ends_fit, more, rises, is))
+
+  pub not_empty : 1 ≤ length h.counts
+  not_empty = omega only (sound.reached)
+
+  pub high_inside : index (scale h) h.high < length h.counts
+  high_inside = rw sound.covered (index_bins (scale h) h.high)
+
+  pub greatest_small : h.greatest ≤ top
+  greatest_small =
+      elim sound.greatest_ends [
+        | inl none_yet ↦ omega only (none_yet)
+        | inr is ↦
+          omega only (is, highest_is (scale h) h.greatest, (bucket_fits (index (scale h) h.greatest) sound.reached).1)
+      ]
+
+  -- ---- Recording
+
+  -- The new greatest value is the old one or that of the recorded value's bucket.
+  greatest_case : (v : ℕ) → let g = max h.greatest (highest (scale h) v) in
+      ((g ≡ h.greatest) × (highest (scale h) v ≤ h.greatest)) ⊎ ((g ≡ highest (scale h) v) × (h.greatest ≤ highest (scale h) v))
+  greatest_case v =
+      let cases : (highest (scale h) v ≤ h.greatest) ⊎ (h.greatest < highest (scale h) v) = omega only in
+      elim cases [
+        | inl less ↦ inl (omega only (less), less)
+        | inr more ↦ inr (omega only (more), omega only (more))
+      ]
+
+  greatest_reaches : (v : ℕ) → let g = max h.greatest (highest (scale h) v) in
+      (index (scale h) h.greatest ≤ index (scale h) g) × (index (scale h) v ≤ index (scale h) g)
+  greatest_reaches v =
+      let c = scale h in
+      let g = max h.greatest (highest (scale h) v) in
+      ( index_mono (scale h) h.greatest (max h.greatest (highest (scale h) v)) (omega only)
+      , omega only (index_highest (scale h) v,
+          index_mono (scale h) (highest (scale h) v) (max h.greatest (highest (scale h) v)) (omega only)) )
+
+  noted_reached : (v n : ℕ) → index (scale h) v < length h.counts
+      → index (scale h) (max h.greatest (highest (scale h) v)) < length (put h.counts (index (scale h) v) n)
+  noted_reached v n inside =
+      let long = put_length h.counts (index (scale h) v) n in
+      elim (greatest_case v) [
+        | inl (is, _) ↦ omega only (long, ap (index (scale h)) is, sound.reached)
+        | inr (is, _) ↦ omega only (long, ap (index (scale h)) is, index_highest (scale h) v, inside)
+      ]
+
+  noted_ends : (v : ℕ) → let g = max h.greatest (highest (scale h) v) in
+      (g ≡ 0) ⊎ (g ≡ highest (scale h) g)
+  noted_ends v =
+      elim (greatest_case v) [
+        | inl (is, _) ↦ subst (λ g. (g ≡ 0) ⊎ (g ≡ highest (scale h) g)) (sym is) sound.greatest_ends
+        | inr (is, _) ↦
+          inr (is ∙ sym (highest_same (scale h) (highest (scale h) v) v (index_highest (scale h) v))
+            ∙ ap (highest (scale h)) (sym is))
+      ]
+
+  least_case : (v : ℕ) → let l = lowered (scale h) h.least v in
+      ((l ≡ h.least) ⊎ (l ≡ lowest (scale h) v)) × (l ≤ h.least) × (0 < index (scale h) v → l ≤ lowest (scale h) v)
+  least_case v =
+      let cases : (index (scale h) v ≡ 0) ⊎ (0 < index (scale h) v) = omega only in
+      elim cases [
+        | inl zero_index ↦
+          let test : eqb (index (scale h) v) 0 ≡ true = grind only (zero_index) in
+          rw test (inl refl, omega only, λ more. absurd (omega only (more, zero_index)))
+        | inr more ↦
+          let test : eqb (index (scale h) v) 0 ≡ false = grind only (more) in
+          rw test (smaller h.least (lowest (scale h) v), omega only, λ _. omega only)
+      ]
+    where
+      smaller : (a b : ℕ) → (min a b ≡ a) ⊎ (min a b ≡ b)
+      smaller a b = omega only
+
+  noted_starts : (v : ℕ) → let l = lowered (scale h) h.least v in (l ≡ top) ⊎ (l ≡ lowest (scale h) l)
+  noted_starts v =
+      elim (least_case v).0 [
+        | inl is ↦ subst (λ l. (l ≡ top) ⊎ (l ≡ lowest (scale h) l)) (sym is) sound.least_starts
+        | inr is ↦
+          inr (is ∙ sym (lowest_same (scale h) (lowest (scale h) v) v (index_lowest (scale h) v))
+            ∙ ap (lowest (scale h)) (sym is))
+      ]
+
+  noted_above : (v n i : ℕ) → 0 < get_or (put h.counts (index (scale h) v) n) i 0
+      → i ≤ index (scale h) (max h.greatest (highest (scale h) v))
+  noted_above v n i more =
+      let (old, new) = greatest_reaches v in
+      let cases : (index (scale h) v ≡ i) ⊎ (index (scale h) v ≢ i) = same_or_not (index (scale h) v) i in
+      elim cases [
+        | inl same ↦ omega only (same, new)
+        | inr other ↦
+          let before = sound.none_above i (subst (λ n. 0 < n) (put_other h.counts (index (scale h) v) i n other) more) in
+          omega only (before, old)
+      ]
+
+  noted_below : (v n i : ℕ) → 0 < get_or (put h.counts (index (scale h) v) n) (suc i) 0
+      → lowered (scale h) h.least v ≤ first (scale h) (suc i)
+  noted_below v n i more =
+      let (_, down, new) = least_case v in
+      let cases : (index (scale h) v ≡ suc i) ⊎ (index (scale h) v ≢ suc i) = same_or_not (index (scale h) v) (suc i) in
+      elim cases [
+        | inl same ↦
+          omega only (new (omega only (same)), lowest_is (scale h) v, ap (first (scale h)) same)
+        | inr other ↦
+          let before =
+            sound.none_below i (subst (λ n. 0 < n) (put_other h.counts (index (scale h) v) (suc i) n other) more) in
+          omega only (before, down)
+      ]
+
+  pub noted_sound : (v n : ℕ) → index (scale h) v < length h.counts → Sound (noted h v n)
+  noted_sound v n inside = record {
+    some = sound.some;
+    twice = sound.twice;
+    within = sound.within;
+    few = sound.few;
+    narrow = sound.narrow;
+    covered = put_length h.counts (index (scale h) v) n ∙ sound.covered;
+    reached = noted_reached v n inside;
+    greatest_ends = noted_ends v;
+    least_starts = noted_starts v;
+    none_above = noted_above v n;
+    none_below = noted_below v n;
+  }
+
+  pub recorded_sound : (v n : ℕ) → index (scale h) v < length h.counts → Sound (recorded h v n)
+  recorded_sound v n inside = either (eqb n 0)
+    where
+      either : (test : Bool) → Sound (cond test h (noted h v n))
+      either true = sound
+      either false = noted_sound v n inside
+
+  -- ---- Growing
+
+  pub grown_at : (v high i : ℕ) → get_or (grown h v high).counts i 0 ≡ get_or h.counts i 0
+  grown_at v high i =
+      let more = bins (scale h) v - length h.counts in
+      let cases : (i < length h.counts) ⊎ (length h.counts ≤ i) = omega only in
+      elim cases [
+        | inl inside ↦ get_or-append h.counts (replicate (bins (scale h) v - length h.counts) 0) 0 i inside
+        | inr past ↦
+          get_or-append_right h.counts (replicate (bins (scale h) v - length h.counts) 0) 0 i past
+          ∙ zeros (bins (scale h) v - length h.counts) (i - length h.counts)
+          ∙ sym (get_or-eq_default h.counts 0 past)
+      ]
+
+  pub grown_sound : (v high : ℕ) → length h.counts ≤ bins (scale h) v → h.high ≤ high → high ≤ top
+      → bins (scale h) high ≡ bins (scale h) v → Sound (grown h v high)
+  grown_sound v high longer higher within same =
+      let long : length (grown h v high).counts ≡ bins (scale h) v =
+        length-append h.counts (replicate (bins (scale h) v - length h.counts) 0)
+        ∙ ap (λ n. length h.counts + n) (length-replicate {A = ℕ} (bins (scale h) v - length h.counts) 0)
+        ∙ omega only (longer) in
+      record {
+        some = sound.some;
+        twice = omega only (sound.twice, higher);
+        within = within;
+        few = sound.few;
+        narrow = sound.narrow;
+        covered = long ∙ sym same;
+        reached = omega only (long, longer, sound.reached);
+        greatest_ends = sound.greatest_ends;
+        least_starts = sound.least_starts;
+        none_above = λ i more. sound.none_above i (subst (λ n. 0 < n) (grown_at v high i) more);
+        none_below = λ i more. sound.none_below i (subst (λ n. 0 < n) (grown_at v high (suc i)) more);
+      }
+
+  -- `record` grows for a value beyond the last bucket.
+  pub room_sound : (v : ℕ) → v ≤ top → length h.counts ≤ index (scale h) v
+      → Sound (grown h v (last (scale h) (bins (scale h) v - 1)))
+  room_sound v small beyond =
+      let c = scale h in
+      let inside = index_bins (scale h) v in
+      let more : h.high < v = higher (scale h) h.high v (omega only (high_inside, beyond)) in
+      let end = bins_end (scale h) v sound.narrow (omega only (small)) in
+      let next = last_next (scale h) v in
+      let is : last (scale h) (bins (scale h) v - 1) ≡ first (scale h) (bins (scale h) v) - 1 =
+        ap (λ j. first (scale h) j - 1) next in
+      let one = index_in (scale h) v in
+      let above = first_mono (scale h) (suc (index (scale h) v)) (bins (scale h) v) inside in
+      grown_sound v (last (scale h) (bins (scale h) v - 1)) (omega only (beyond, inside))
+        (omega only (more, one, above, is)) (omega only (is, end)) (bins_last (scale h) v)
+
+  -- `add` grows for the greatest value of the other histogram.
+  pub all_sound : (peak greatest : ℕ) → peak ≤ greatest → greatest ≤ top → length h.counts ≤ index (scale h) peak
+      → Sound (grown h greatest greatest)
+  all_sound peak greatest less small beyond =
+      let further = index_mono (scale h) peak greatest less in
+      let more : h.high < greatest = higher (scale h) h.high greatest (omega only (high_inside, beyond, further)) in
+      grown_sound greatest greatest (omega only (beyond, further, index_bins (scale h) greatest)) (omega only (more))
+        small refl
+
+  -- ---- Counts that are measured anew
+
+  measured_reached : (xs : List ℕ) → length xs ≡ length h.counts → index (scale h) (greatest_of (scale h) xs) < length xs
+  measured_reached xs long = go (last_used xs) refl
+    where
+      go : (found : Option ℕ) → last_used xs ≡ found → index (scale h) (highest_of (scale h) found) < length xs
+      go none _ =
+          omega only (index_zero (scale h), long, not_empty)
+      go (some i) is =
+          omega only ((last_ends (scale h) i).1, used_inside xs i (last_at xs i is).0)
+
+  measured_ends : (xs : List ℕ) → let g = greatest_of (scale h) xs in (g ≡ 0) ⊎ (g ≡ highest (scale h) g)
+  measured_ends xs = go (last_used xs)
+    where
+      go : (found : Option ℕ) → let g = highest_of (scale h) found in (g ≡ 0) ⊎ (g ≡ highest (scale h) g)
+      go none = inl refl
+      go (some i) = inr (sym (last_ends (scale h) i).0)
+
+  measured_starts : (xs : List ℕ) → let l = least_of (scale h) xs in (l ≡ top) ⊎ (l ≡ lowest (scale h) l)
+  measured_starts xs = go (after_first xs)
+    where
+      go : (found : Option ℕ) → let l = lowest_of (scale h) found in (l ≡ top) ⊎ (l ≡ lowest (scale h) l)
+      go none = inl refl
+      go (some i) = inr (sym (first_at (scale h) i))
+
+  measured_above : (xs : List ℕ) (i : ℕ) → 0 < get_or xs i 0 → i ≤ index (scale h) (greatest_of (scale h) xs)
+  measured_above xs i more = go (last_used xs) refl
+    where
+      go : (found : Option ℕ) → last_used xs ≡ found → i ≤ index (scale h) (highest_of (scale h) found)
+      go none is =
+          elim (last_or_none xs) [
+            | inl all ↦ absurd (omega only (more, all i))
+            | inr (j, (here, after)) ↦
+              absurd (let clash : some j ≡ none = sym (last_some xs j after here) ∙ is in cc only (clash))
+          ]
+      go (some j) is =
+          let (here, after) = last_at xs j is in
+          let cases : (i ≤ j) ⊎ (j < i) = omega only in
+          elim cases [
+            | inl less ↦ omega only (less, (last_ends (scale h) j).1)
+            | inr past ↦ absurd (omega only (more, after i past))
+          ]
+
+  measured_below : (xs : List ℕ) (i : ℕ) → 0 < get_or xs (suc i) 0 → least_of (scale h) xs ≤ first (scale h) (suc i)
+  measured_below [] i more = absurd (omega only (more))
+  measured_below (x ∷ xs) i more = go (first_used xs) refl
+    where
+      go : (found : Option ℕ) → first_used xs ≡ found → lowest_of (scale h) (one_more found) ≤ first (scale h) (suc i)
+      go none is =
+          elim (first_or_none xs) [
+            | inl all ↦ absurd (omega only (more, all i))
+            | inr (j, (here, before)) ↦
+              absurd (let clash : some j ≡ none = sym (first_some xs j before here) ∙ is in cc only (clash))
+          ]
+      go (some j) is =
+          let (here, before) = first_at_used xs j is in
+          let cases : (j ≤ i) ⊎ (i < j) = omega only in
+          elim cases [
+            | inl less ↦ first_mono (scale h) (suc j) (suc i) (omega only (less))
+            | inr early ↦ absurd (omega only (more, before i early))
+          ]
+
+  pub measured_sound : (xs : List ℕ) → length xs ≡ length h.counts → Sound (measured h xs)
+  measured_sound xs long = record {
+    some = sound.some;
+    twice = sound.twice;
+    within = sound.within;
+    few = sound.few;
+    narrow = sound.narrow;
+    covered = long ∙ sound.covered;
+    reached = measured_reached xs long;
+    greatest_ends = measured_ends xs;
+    least_starts = measured_starts xs;
+    none_above = measured_above xs;
+    none_below = measured_below xs;
+  }
+
+  -- ---- Emptying
+
+  nothing : (n i : ℕ) → 0 < get_or {A = ℕ} (replicate n 0) i 0 → ⊥
+  nothing n i more = omega only (more, zeros n i)
+
+  pub cleared_sound : Sound (cleared h)
+  cleared_sound =
+      let long = length-replicate {A = ℕ} (length h.counts) 0 in
+      record {
+        some = sound.some;
+        twice = sound.twice;
+        within = sound.within;
+        few = sound.few;
+        narrow = sound.narrow;
+        covered = long ∙ sound.covered;
+        reached = omega only (long, sound.reached);
+        greatest_ends = sound.greatest_ends;
+        least_starts = sound.least_starts;
+        none_above = λ i more. absurd (nothing (length h.counts) i more);
+        none_below = λ i more. absurd (nothing (length h.counts) (suc i) more);
+      }
+
+  pub reset_sound : Sound (reset h)
+  reset_sound =
+      let long = length-replicate {A = ℕ} (length h.counts) 0 in
+      record {
+        some = sound.some;
+        twice = sound.twice;
+        within = sound.within;
+        few = sound.few;
+        narrow = sound.narrow;
+        covered = long ∙ sound.covered;
+        reached = omega only (long, not_empty, index_zero (scale h));
+        greatest_ends = inl refl;
+        least_starts = inl refl;
+        none_above = λ i more. absurd (nothing (length h.counts) i more);
+        none_below = λ i more. absurd (nothing (length h.counts) (suc i) more);
+      }
+
+  pub auto_sound : (enabled : Bool) → Sound (with_auto enabled h)
+  auto_sound enabled = record {
+    some = sound.some;
+    twice = sound.twice;
+    within = sound.within;
+    few = sound.few;
+    narrow = sound.narrow;
+    covered = sound.covered;
+    reached = sound.reached;
+    greatest_ends = sound.greatest_ends;
+    least_starts = sound.least_starts;
+    none_above = sound.none_above;
+    none_below = sound.none_below;
+  }
+
+pub empty_sound : (low high digits : ℕ) → 1 ≤ low → 2 * low ≤ high → high ≤ top → digits ≤ 5
+    → (scale_for low digits).unit + (scale_for low digits).half ≤ 62 → Sound (empty low high digits)
+empty_sound low high digits one twice within few narrow =
+    let c = scale_for low digits in
+    let long = length-replicate {A = ℕ} (bins c high) 0 in
+    record {
+      some = one;
+      twice = twice;
+      within = within;
+      few = few;
+      narrow = narrow;
+      covered = long;
+      reached = omega only (long, index_zero c, index_bins c high);
+      greatest_ends = inl refl;
+      least_starts = inl refl;
+      none_above = λ i more. absurd (omega only (more, zeros (bins c high) i));
+      none_below = λ i more. absurd (omega only (more, zeros (bins c high) (suc i)));
+    }
+
+-- ---- Two histograms
+
+-- If there is a bucket for the lowest value of a source's last bucket in use, then there is one for all of its values.
+pub reaches : (into : Scale) (source : State) → Sound source → (count : ℕ) → index into (peak source) < count
+    → Reaches into (scale source) source.counts count
+reaches into source sound count inside j more =
+    let c = scale source in
+    let up = sound.none_above j more in
+    let less = first_mono c j (index c source.greatest) up in
+    let further = index_mono into (first c j) (peak source) (omega only (less, lowest_is c source.greatest)) in
+    ( (bucket_fits source sound j (used_inside source.counts j more)).0
+    , omega only (further, inside) )
+
+-- ---- What `recorded` leaves as it is
+
+pub recorded_keeps : (h : State) (v n : ℕ) → (length (recorded h v n).counts ≡ length h.counts)
+    × (scale (recorded h v n) ≡ scale h)
+recorded_keeps h v n = either (eqb n 0)
+  where
+    either : (test : Bool) → (length (cond test h (noted h v n)).counts ≡ length h.counts)
+        × (scale (cond test h (noted h v n)) ≡ scale h)
+    either true = (refl, refl)
+    either false = (put_length h.counts (index (scale h) v) n, refl)
+
+pub filled_keeps : (h : State) (v n interval steps : ℕ) → (length (filled h v n interval steps).counts ≡ length h.counts)
+    × (scale (filled h v n interval steps) ≡ scale h)
+filled_keeps h v n interval zero = (refl, refl)
+filled_keeps h v n interval (suc j) =
+    let (one, two) = filled_keeps h v n interval j in
+    let (three, four) = recorded_keeps (filled h v n interval j) (v - interval * suc j) n in
+    (three ∙ one, four ∙ two)
+
+-- After `with_room` there is a bucket for the value.
+pub room_index : (h : State) (v : ℕ) → (index (scale h) v < length (with_room h v).counts)
+    × (scale (with_room h v) ≡ scale h)
+room_index h v =
+    let cases : (index (scale h) v < length h.counts) ⊎ (length h.counts ≤ index (scale h) v) = omega only in
+    elim cases [
+      | inl inside ↦ let test : fits h v ≡ true = grind only (inside) in rw test (inside, refl)
+      | inr beyond ↦
+        let test : fits h v ≡ false = grind only (beyond) in
+        let more = bins (scale h) v - length h.counts in
+        let long : length (h.counts ++ replicate (bins (scale h) v - length h.counts) 0) ≡ bins (scale h) v =
+          length-append h.counts (replicate (bins (scale h) v - length h.counts) 0)
+          ∙ ap (λ n. length h.counts + n) (length-replicate {A = ℕ} (bins (scale h) v - length h.counts) 0)
+          ∙ omega only (beyond, index_bins (scale h) v) in
+        rw test (omega only (long, index_bins (scale h) v), refl)
+    ]

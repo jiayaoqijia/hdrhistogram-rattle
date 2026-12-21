@@ -1,0 +1,103 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.example.crate.needs use
+    time_at-loop-t-init-goal, time_at-loop-t-preserved-goal, time_at-returns-clause-time-goal,
+    time_at-returns-then-is_empty-clause-none-goal
+from Rattle.hdrhistogram.specs.Answers use value_at_quantile
+from Rattle.hdrhistogram.specs.Floats use rank
+from Rattle.hdrhistogram.specs.Lemmas.Recorded use
+    Holds, after_record_holds, below, below_mono, empty_holds, quantile_law, settings_kept
+from Rattle.hdrhistogram.specs.Lemmas.Scales use narrow
+from Rattle.hdrhistogram.specs.Scales use Scale, highest, lowest, scale_for, width
+from Rattle.hdrhistogram.specs.States use State, accepts, empty, fits, scale, total, with_auto
+from RattleGenerated.Prelude use
+    Bool, List, Ok, Some, false, ◌||◌, [], cond, eqb, inl, inr, length, refl, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleIeee.Float use Float
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+-- With lowest value 1 and 3 digits, no value is more than 0.1 % below the highest one of its bucket.
+near : (c : Scale) (v : ℕ) → c ≡ scale_for 1 3 → highest c v - highest c v / 1000 ≤ lowest c v
+near c v is =
+    let widths = narrow 1 3 v in
+    rw is
+      ( elim widths [
+        | inl one ↦ omega only (one)
+        | inr thin ↦ omega only (thin)
+      ])
+
+answer : (h : State) (times seen : List ℕ) (q : Float) → Holds h seen → 0 < length seen → length seen ≡ length times
+    → ((x : ℕ) → below x seen ≡ below x times) → h.low ≡ 1 → h.digits ≡ 3
+    → let t = highest (scale h) (value_at_quantile h q) in
+      let k = rank q (length times) in
+      (k ≤ below (t + 1) times) × (below (t - t / 1000) times < k)
+answer h times seen q holds more long same low digits =
+    let c = scale h in
+    let v = value_at_quantile h q in
+    let t = highest c v in
+    let law = quantile_law h seen q holds more in
+    let k_is = ap (rank q) long in
+    let c_is : c ≡ scale_for 1 3 = ap (λ l. scale_for l h.digits) low ∙ ap (scale_for 1) digits in
+    let less = below_mono (t - t / 1000) (lowest c v) seen (near c v c_is) in
+    (omega only (law.1, k_is, same (t + 1)), omega only (law.0, k_is, less, same (t - t / 1000)))
+
+made_auto : Holds (with_auto true (empty 1 2 3)) []
+made_auto =
+    let new = empty_holds 1 2 3 in
+    record { upto = new.upto; all = new.all; few = new.few; }
+
+pub time_at-loop-t-init {𝓁} : time_at-loop-t-init-goal {𝓁}
+time_at-loop-t-init known =
+    let made : known.in-Ok.field-0 ≡ with_auto true (empty 1 2 3) =
+      cc only (known.new-held.ensures.value, known.in-Ok.is) in
+    let all : known.into_iter.result ≡ known.args.times.now = known.into_iter.ensures.value in
+    rw made ([], made_auto, λ x. omega only (ap (below x) all), omega only (ap length all), refl, refl, refl)
+
+takes_all : (h : State) (v : ℕ) → h.auto ≡ true → accepts h v ≡ true
+takes_all h v is = go (fits h v) h.auto is
+  where
+    go : (a b : Bool) → b ≡ true → (a || b) ≡ true
+    go true b is = refl
+    go false b is = is
+
+pub time_at-loop-t-preserved {𝓁} : time_at-loop-t-preserved-goal {𝓁}
+time_at-loop-t-preserved known =
+    let old = known.loop-t.held in
+    let v = known.in-Some.field-0.now in
+    let (done, held, counts, long, auto_is, low_is, digits_is) = known.loop-t.invariant in
+    let taken : known.loop-t.t-iterator ≡ v ∷ known.borrow-next.new = grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let size = known.ranges.times-length in
+    let kept = settings_kept old v 1 in
+    rw known.record.ensures.new
+      ( v ∷ done
+      , after_record_holds old done v held (takes_all old v auto_is) (omega only (long, ap length taken, size, known.wide_words.address_space))
+      , λ x. omega only (counts x, ap (below x) taken)
+      , omega only (long, ap length taken)
+      , kept.0 ∙ auto_is, kept.1 ∙ low_is, kept.2 ∙ digits_is )
+
+pub time_at-returns-then-is_empty-clause-none {𝓁} : time_at-returns-then-is_empty-clause-none-goal {𝓁}
+time_at-returns-then-is_empty-clause-none known _ =
+    let (done, held, counts, long, auto_is, low_is, digits_is) = known.loop-t.invariant in
+    let left : known.loop-t.t-iterator ≡ [] = grind_qf only (known.next.ensures.value, known.in-None.is) in
+    let none_in : total known.loop-t.held ≡ 0 = grind only (known.is_empty.ensures.value, known.if-is_empty.is) in
+    omega only (none_in, held.all, held.few, long, ap length left)
+
+pub time_at-returns-clause-time {𝓁} : time_at-returns-clause-time-goal {𝓁}
+time_at-returns-clause-time known t is =
+    let h = known.loop-t.held in
+    let (done, held, counts, long, auto_is, low_is, digits_is) = known.loop-t.invariant in
+    let left : known.loop-t.t-iterator ≡ [] = grind_qf only (known.next.ensures.value, known.in-None.is) in
+    let some_in : 0 < total known.loop-t.held = grind only (known.is_empty.ensures.value, known.if-is_empty.is) in
+    let found = answer h known.args.times.now done known.args.quantile held (omega only (some_in, held.all))
+      (omega only (long, ap length left)) (λ x. omega only (counts x, ap (below x) left)) low_is digits_is in
+    let t_is : highest (scale h) (value_at_quantile h known.args.quantile) ≡ t =
+      ap (highest (scale h)) (sym known.value_at_quantile.ensures.value) ∙ sym known.highest_equivalent.ensures.value
+      ∙ (cc only (is)) in
+    subst (λ t. (rank known.args.quantile (length known.args.times.now) ≤ below (t + 1) known.args.times.now)
+      × (below (t - t / 1000) known.args.times.now < rank known.args.quantile (length known.args.times.now))) t_is found

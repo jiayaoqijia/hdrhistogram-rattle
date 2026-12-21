@@ -1,0 +1,55 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Which values are counted together. A bucket has a number, a lowest value and a width. The first 2 * 2 ^ half buckets
+-- are 2 ^ unit wide. After these, each further 2 ^ half buckets are twice as wide as those before.
+
+from Prim.Native.Nat use log2, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use ltb
+from std.Bool use cond
+
+pub record Scale : Type 0 where
+  pub unit : ℕ
+  pub half : ℕ
+
+-- The scale for a lowest value that is to be told from 0, and a number of significant digits: 2 ^ unit is the largest
+-- power of 2 up to `low`, and 2 * 2 ^ half the smallest one from 2 * 10 ^ digits on.
+abbrev pub scale_for : (low digits : ℕ) → Scale
+scale_for low digits = record { unit = log2 low; half = log2 (2 * 10 ^ digits - 1); }
+
+-- How often the width has doubled.
+abbrev pub doublings : Scale → ℕ → ℕ
+doublings s value = log2 value - (s.unit + s.half)
+
+-- The width of a value's bucket.
+abbrev pub width : Scale → ℕ → ℕ
+width s value = 2 ^ (s.unit + doublings s value)
+
+-- The number of a value's bucket.
+abbrev pub index : Scale → ℕ → ℕ
+index s value = doublings s value * 2 ^ s.half + value / width s value
+
+-- The lowest value of the bucket with a number.
+abbrev pub first : Scale → ℕ → ℕ
+first s i =
+    cond (ltb i (2 ^ s.half))
+      (i * 2 ^ s.unit)
+      ((2 ^ s.half + i % 2 ^ s.half) * 2 ^ (s.unit + (i / 2 ^ s.half - 1)))
+
+-- The highest one.
+abbrev pub last : Scale → ℕ → ℕ
+last s i = first s (i + 1) - 1
+
+-- The lowest, the highest and the middle one of the values that are counted with this one.
+abbrev pub lowest : Scale → ℕ → ℕ
+lowest s value = value / width s value * width s value
+
+abbrev pub highest : Scale → ℕ → ℕ
+highest s value = lowest s value + (width s value - 1)
+
+abbrev pub median : Scale → ℕ → ℕ
+median s value = lowest s value + width s value / 2
+
+-- The lowest value of the next bucket, or 2 ^ 64 - 1 if that is no u64.
+abbrev pub next : Scale → ℕ → ℕ
+next s value = min (2 ^ 64 - 1) (lowest s value + width s value)

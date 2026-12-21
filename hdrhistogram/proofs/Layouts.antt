@@ -1,0 +1,255 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The goals of the arithmetic from values to buckets and back.
+from RattleGenerated.Prelude use ThisTarget
+mod Layouts {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, log2, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.hdrhistogram.crate.needs {𝓁} as needs
+from Rattle.hdrhistogram.specs.Lemmas.Numbers use
+    bins_fit, end_fits, few_doublings, first_at, half_fits, index_below, next_first, shift_fits, shift_of, width_fits,
+    zeros_left
+from Rattle.hdrhistogram.specs.Lemmas.Scales use first_rises, log2_below
+from Rattle.hdrhistogram.specs.Scales use Scale, doublings, first, index, last, lowest, scale_for, width
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Bool use leb, ltb
+from native.Nat use div-eq_of_lt, mod-eq_of_lt, mod-lt, mul-le-mul_right, one-mul
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+shifted : (x : ℕ) (space : ℕ) → space ≡ 2 ^ 64 → x < 2 ^ 64 → x % space ≡ x
+shifted x space is small = ap (λ m. x % m) is ∙ mod-eq_of_lt small
+
+-- ---- Making one
+
+pub layout-impl-Layout-new-invariant_of-result : needs.layout-impl-Layout-new-invariant_of-result-goal
+layout-impl-Layout-new-invariant_of-result known = record {
+  narrow = known.if-unit-gt62.is;
+  few = grind_qf;
+  zeros_is = omega only (known.if-unit-gt62.is);
+  floor_is = ap (λ n. n % 2 ^ 64) (one-mul (2 ^ (known.unit.result + known.match-digits.half)))
+    ∙ mod-eq_of_lt (two-pow-lt-two-pow (known.unit.result + known.match-digits.half) 64 (omega only (known.if-unit-gt62.is)));
+}
+
+-- ---- From a value
+
+seen_zeros : (v u h zeros floor count : ℕ) → zeros + (u + h) ≡ 63 → floor ≡ 2 ^ (u + h)
+    → LeadingZeros 64 (bit_or v floor) count → count ≤ zeros × zeros - count ≡ log2 v - (u + h)
+seen_zeros v u h zeros floor count all floor_is is =
+    zeros_left v (u + h) zeros count all (subst (λ f. LeadingZeros 64 (bit_or v f) count) floor_is is)
+
+pub layout-impl-Layout-doublings-overflow_sub-result : needs.layout-impl-Layout-doublings-overflow_sub-result-goal
+layout-impl-Layout-doublings-overflow_sub-result known =
+    let self = known.fields_of-self in
+    (seen_zeros known.args.value self.unit self.half self.zeros self.floor known.leading_zeros.result
+      known.invariant_of-self.zeros_is known.invariant_of-self.floor_is known.leading_zeros.ensures.value).0
+
+pub layout-impl-Layout-doublings-returns-clause-is : needs.layout-impl-Layout-doublings-returns-clause-is-goal
+layout-impl-Layout-doublings-returns-clause-is known =
+    let self = known.fields_of-self in
+    rw self.is
+      (seen_zeros known.args.value self.unit self.half self.zeros self.floor known.leading_zeros.result
+        known.invariant_of-self.zeros_is known.invariant_of-self.floor_is known.leading_zeros.ensures.value).1
+
+pub layout-impl-Layout-doublings-returns-clause-small : needs.layout-impl-Layout-doublings-returns-clause-small-goal
+layout-impl-Layout-doublings-returns-clause-small known =
+    let self = known.fields_of-self in
+    rw self.is (omega only (known.invariant_of-self.zeros_is))
+
+index_fits : (c : Scale) (v : ℕ) → c.unit + c.half ≤ 62 → c.half ≤ 17 → v < 2 ^ 64
+    → (doublings c v * 2 ^ c.half ≤ 65 * 2 ^ 17) × (index c v < 65 * 2 ^ 17)
+index_fits c v narrow few small =
+    let all = bins_fit c v narrow few small in
+    (omega only (all), omega only (all, index_below c v))
+
+index_code : (c : Scale) (v k space : ℕ) → space ≡ 2 ^ 64 → c.unit + c.half ≤ 62 → c.half ≤ 17 → v < 2 ^ 64
+    → k ≡ doublings c v → (k * 2 ^ c.half % space + v / 2 ^ (c.unit + k) < space)
+      × (k * 2 ^ c.half % space + v / 2 ^ (c.unit + k) ≡ index c v)
+index_code c v k space is narrow few small k_is =
+    let fit = index_fits c v narrow few small in
+    let same : k * 2 ^ c.half % space ≡ doublings c v * 2 ^ c.half =
+      shifted (k * 2 ^ c.half) space is (omega only (fit.0, ap (λ n. n * 2 ^ c.half) k_is))
+        ∙ ap (λ n. n * 2 ^ c.half) k_is in
+    let whole : k * 2 ^ c.half % space + v / 2 ^ (c.unit + k) ≡ index c v =
+      ap (λ n. n + v / 2 ^ (c.unit + k)) same ∙ ap (λ n. doublings c v * 2 ^ c.half + v / 2 ^ (c.unit + n)) k_is in
+    (omega only (whole, fit.1, is), whole)
+
+pub layout-impl-Layout-index-overflow_add-result-2 : needs.layout-impl-Layout-index-overflow_add-result-2-goal
+layout-impl-Layout-index-overflow_add-result-2 known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    (index_code c known.args.value known.doublings-doublings.result _ known.wide_words.address_space
+      known.invariant_of-self.narrow known.invariant_of-self.few known.ranges.value
+      (known.doublings-doublings.ensures.is ∙ ap (λ s. doublings s known.args.value) self.is)).0
+
+pub layout-impl-Layout-index-returns : needs.layout-impl-Layout-index-returns-goal
+layout-impl-Layout-index-returns known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    (index_code c known.args.value known.doublings-doublings.result _ known.wide_words.address_space
+      known.invariant_of-self.narrow known.invariant_of-self.few known.ranges.value
+      (known.doublings-doublings.ensures.is ∙ ap (λ s. doublings s known.args.value) self.is)).1
+    ∙ ap (λ s. index s known.args.value) (sym self.is)
+
+pub layout-impl-Layout-bins-returns : needs.layout-impl-Layout-bins-returns-goal
+layout-impl-Layout-bins-returns known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let is : known.doublings.result ≡ doublings c known.args.value =
+      known.doublings.ensures.is ∙ ap (λ s. doublings s known.args.value) self.is in
+    let fit = bins_fit c known.args.value known.invariant_of-self.narrow known.invariant_of-self.few known.ranges.value in
+    let same : (known.doublings.result + 2) * 2 ^ self.half ≡ (doublings c known.args.value + 2) * 2 ^ self.half =
+      ap (λ n. (n + 2) * 2 ^ self.half) is in
+    shifted ((known.doublings.result + 2) * 2 ^ self.half) _ known.wide_words.address_space (omega only (same, fit))
+    ∙ same ∙ ap (λ s. (doublings s known.args.value + 2) * 2 ^ s.half) (sym self.is)
+
+widths : (c : Scale) (v k : ℕ) → c.unit + c.half ≤ 62 → v < 2 ^ 64 → k ≡ doublings c v
+    → 1 * 2 ^ (c.unit + k) % 2 ^ 64 ≡ width c v
+widths c v k narrow small is =
+    ap (λ n. n % 2 ^ 64) (one-mul (2 ^ (c.unit + k)) ∙ ap (λ n. 2 ^ (c.unit + n)) is)
+      ∙ mod-eq_of_lt (width_fits c v narrow small)
+
+pub layout-impl-Layout-width-returns : needs.layout-impl-Layout-width-returns-goal
+layout-impl-Layout-width-returns known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    widths c known.args.value known.doublings.result known.invariant_of-self.narrow known.ranges.value
+      (known.doublings.ensures.is ∙ ap (λ s. doublings s known.args.value) self.is)
+    ∙ ap (λ s. width s known.args.value) (sym self.is)
+
+-- ---- From a bucket
+
+record Code (c : Scale) (i doubled half space : ℕ) : Type 0 where
+  sum : half + bit_and i (half - 1) < 2 ^ 64
+  shift : c.unit + (doubled - 1) < 64
+  is : (half + bit_and i (half - 1)) * 2 ^ (c.unit + (doubled - 1)) ≡ first c i
+
+first_code : (c : Scale) (i doubled half space : ℕ) → space ≡ 2 ^ 64 → c.half ≤ 17 → first c i < 2 ^ 64
+    → doubled ≡ i / 2 ^ c.half → doubled ≢ 0 → half ≡ 1 * 2 ^ c.half % space → Code c i doubled half space
+first_code c i doubled half space wide few small doubled_is some half_is =
+    let b_small = half_fits c.half few in
+    let one : half ≡ 2 ^ c.half =
+      half_is ∙ shifted (1 * 2 ^ c.half) space wide (omega only (b_small)) ∙ one-mul (2 ^ c.half) in
+    let rest : bit_and i (half - 1) ≡ i % 2 ^ c.half =
+      ap (λ n. bit_and i (n - 1)) one ∙ bit_and-two-pow-sub-one c.half i in
+    let less : i % 2 ^ c.half < 2 ^ c.half = mod-lt i {m = 2 ^ c.half} (two-pow-pos c.half) in
+    let far : 2 ^ c.half ≤ i = reach i (2 ^ c.half) (λ is. some (doubled_is ∙ is)) in
+    let test : ltb i (2 ^ c.half) ≡ false = grind only (far) in
+    let whole : (half + bit_and i (half - 1)) * 2 ^ (c.unit + (doubled - 1)) ≡ first c i =
+      rw (one, bit_and-two-pow-sub-one c.half i, doubled_is, test) refl in
+    let sum : half + bit_and i (half - 1) < 2 ^ 64 = omega only (one, rest, less, b_small) in
+    record {
+      sum = sum;
+      shift = shift_of (half + bit_and i (half - 1)) (c.unit + (doubled - 1))
+        (omega only (one, two-pow-pos c.half)) (omega only (whole, small));
+      is = whole;
+    }
+  where
+    reach : (i b : ℕ) → i / b ≢ 0 → b ≤ i
+    reach i b some =
+        let cases : (i < b) ⊎ (b ≤ i) = omega only in
+        elim cases [ inl less ↦ absurd (some (div-eq_of_lt less)) | inr more ↦ more ]
+
+pub layout-impl-Layout-first-overflow_add-result : needs.layout-impl-Layout-first-overflow_add-result-goal
+layout-impl-Layout-first-overflow_add-result known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let code = first_code c known.args.i known.doubled.result known.half.result _ known.wide_words.address_space
+      known.invariant_of-self.few (subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires) known.doubled.is
+      known.if-doubled-eq0.is known.half.is in
+    omega only (code.sum, known.wide_words.address_space)
+
+pub layout-impl-Layout-first-cast-result-2 : needs.layout-impl-Layout-first-cast-result-2-goal
+layout-impl-Layout-first-cast-result-2 known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let code = first_code c known.args.i known.doubled.result known.half.result _ known.wide_words.address_space
+      known.invariant_of-self.few (subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires) known.doubled.is
+      known.if-doubled-eq0.is known.half.is in
+    code.sum
+
+pub layout-impl-Layout-first-cast-result-3 : needs.layout-impl-Layout-first-cast-result-3-goal
+layout-impl-Layout-first-cast-result-3 known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let code = first_code c known.args.i known.doubled.result known.half.result _ known.wide_words.address_space
+      known.invariant_of-self.few (subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires) known.doubled.is
+      known.if-doubled-eq0.is known.half.is in
+    omega only (code.shift)
+
+pub layout-impl-Layout-first-overflow_add-result-2 : needs.layout-impl-Layout-first-overflow_add-result-2-goal
+layout-impl-Layout-first-overflow_add-result-2 known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let code = first_code c known.args.i known.doubled.result known.half.result _ known.wide_words.address_space
+      known.invariant_of-self.few (subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires) known.doubled.is
+      known.if-doubled-eq0.is known.half.is in
+    omega only (code.shift)
+
+pub layout-impl-Layout-first-overflow_shl-result-2 : needs.layout-impl-Layout-first-overflow_shl-result-2-goal
+layout-impl-Layout-first-overflow_shl-result-2 known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let code = first_code c known.args.i known.doubled.result known.half.result _ known.wide_words.address_space
+      known.invariant_of-self.few (subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires) known.doubled.is
+      known.if-doubled-eq0.is known.half.is in
+    code.shift
+
+pub layout-impl-Layout-first-returns : needs.layout-impl-Layout-first-returns-goal
+layout-impl-Layout-first-returns known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    let code = first_code c known.args.i known.doubled.result known.half.result _ known.wide_words.address_space
+      known.invariant_of-self.few (subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires) known.doubled.is
+      known.if-doubled-eq0.is known.half.is in
+    let small = subst (λ s. first s known.args.i < 2 ^ 64) self.is known.requires in
+    ap (λ n. n % 2 ^ 64) code.is ∙ mod-eq_of_lt small ∙ ap (λ s. first s known.args.i) (sym self.is)
+
+last_code : (c : Scale) (i : ℕ) → last c i < 2 ^ 64
+    → (first c i < 2 ^ 64) × (first c i + (width c (first c i) - 1) ≡ last c i)
+last_code c i small =
+    let next = next_first c i in
+    let some : 0 < width c (first c i) = two-pow-pos (c.unit + doublings c (first c i)) in
+    (omega only (next, some, small), omega only (next, some))
+
+pub layout-impl-Layout-last-first-first-requires : needs.layout-impl-Layout-last-first-first-requires-goal
+layout-impl-Layout-last-first-first-requires known = (last_code known.args.self.now known.args.i known.requires).0
+
+last_is : (c : Scale) (i f w : ℕ) → last c i < 2 ^ 64 → f ≡ first c i → w ≡ width c f → f + (w - 1) ≡ last c i
+last_is c i f w small f_is w_is =
+    let w_too : w ≡ width c (first c i) = w_is ∙ ap (width c) f_is in
+    ap (λ n. n + (w - 1)) f_is ∙ ap (λ n. first c i + (n - 1)) w_too ∙ (last_code c i small).1
+
+pub layout-impl-Layout-last-overflow_add-result : needs.layout-impl-Layout-last-overflow_add-result-goal
+layout-impl-Layout-last-overflow_add-result known =
+    omega only (known.requires, last_is known.args.self.now known.args.i known.first-first.result known.width.result
+      known.requires known.first-first.ensures.value known.width.ensures.value)
+
+pub layout-impl-Layout-last-returns : needs.layout-impl-Layout-last-returns-goal
+layout-impl-Layout-last-returns known =
+    last_is known.args.self.now known.args.i known.first-first.result known.width.result
+      known.requires known.first-first.ensures.value known.width.ensures.value
+
+-- ---- The ends of a value's bucket
+
+pub layout-impl-Layout-lowest-returns-clause-room : needs.layout-impl-Layout-lowest-returns-clause-room-goal
+layout-impl-Layout-lowest-returns-clause-room known =
+    let self = known.fields_of-self in
+    let c : Scale = record { unit = self.unit; half = self.half; } in
+    subst (λ s. lowest s known.args.value + width s known.args.value ≤ 2 ^ 64) (sym self.is)
+      (end_fits c known.args.value known.invariant_of-self.narrow known.ranges.value)
+
+pub layout-impl-Layout-highest-overflow_add-result : needs.layout-impl-Layout-highest-overflow_add-result-goal
+layout-impl-Layout-highest-overflow_add-result known =
+    let c = known.args.self.now in
+    omega only (known.lowest.ensures.is, known.lowest.ensures.room, known.width.ensures.value,
+      two-pow-pos (c.unit + doublings c known.args.value))
+
+pub layout-impl-Layout-median-overflow_add-result : needs.layout-impl-Layout-median-overflow_add-result-goal
+layout-impl-Layout-median-overflow_add-result known =
+    let c = known.args.self.now in
+    omega only (known.lowest.ensures.is, known.lowest.ensures.room, known.width.ensures.value,
+      two-pow-pos (c.unit + doublings c known.args.value))

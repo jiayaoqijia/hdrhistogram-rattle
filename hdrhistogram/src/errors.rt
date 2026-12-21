@@ -1,0 +1,110 @@
+// Copyright 2026 The hdrhistogram-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Why a histogram can't be made, or can't take what it is given. The kinds are those of the Rust crate. The ones that
+//! end in `UsizeTypeTooSmall` never occur, since a `usize` has 64 bits here.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreationError {
+    /// The lowest discernible value must be at least 1.
+    LowIsZero,
+    /// It must be at most `u64::MAX / 2`.
+    LowExceedsMax,
+    /// The highest trackable value must be at least twice the lowest discernible one.
+    HighLessThanTwiceLow,
+    /// There can be 0 to 5 significant digits.
+    SigFigExceedsMax,
+    /// The buckets of the first width would go beyond 2^63.
+    CannotRepresentSigFigBeyondLow,
+    UsizeTypeTooSmall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdditionError {
+    /// The other histogram has a value that this one has no bucket for, and it may not grow.
+    OtherAddendValueExceedsRange,
+    ResizeFailedUsizeTypeTooSmall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtractionError {
+    /// The other histogram has a value that this one has no bucket for.
+    SubtrahendValueExceedsMinuendRange,
+    /// The other histogram has more of some value than this one. Nothing was subtracted.
+    SubtrahendCountExceedsMinuendCount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    /// There is no bucket for the value, and the histogram may not grow.
+    ValueOutOfRangeResizeDisabled,
+    ResizeFailedUsizeTypeTooSmall,
+}
+
+impl Display for CreationError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CreationError::LowIsZero => "Lowest discernible value must be >= 1",
+            CreationError::LowExceedsMax => "Lowest discernible value must be <= `u64::MAX / 2`",
+            CreationError::HighLessThanTwiceLow => {
+                "Highest trackable value must be >= 2 * lowest discernible value for some internal calculations"
+            }
+            CreationError::SigFigExceedsMax => "Number of significant digits must be in the range `[0, 5]`",
+            CreationError::CannotRepresentSigFigBeyondLow => {
+                "Cannot represent sigfig worth of values beyond the lowest discernible value"
+            }
+            CreationError::UsizeTypeTooSmall => "The `usize` type is too small to represent the desired configuration",
+        })
+    }
+}
+
+impl Display for AdditionError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AdditionError::OtherAddendValueExceedsRange => {
+                "The other histogram includes values that do not fit in this histogram's range"
+            }
+            AdditionError::ResizeFailedUsizeTypeTooSmall => {
+                "The other histogram includes values that would map to indexes in this histogram that are not expressible for `usize`"
+            }
+        })
+    }
+}
+
+impl Display for SubtractionError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SubtractionError::SubtrahendValueExceedsMinuendRange => {
+                "The other histogram includes values that do not fit in this histogram's range"
+            }
+            SubtractionError::SubtrahendCountExceedsMinuendCount => {
+                "The other histogram includes counts that are higher than the current count for a value, and counts cannot go negative"
+            }
+        })
+    }
+}
+
+impl Display for RecordError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RecordError::ValueOutOfRangeResizeDisabled => {
+                "The value to record is not representable in this histogram and resizing is disabled"
+            }
+            RecordError::ResizeFailedUsizeTypeTooSmall => {
+                "Auto resizing is enabled and must be used to represent the provided value, but the histogram cannot be resized because `usize` cannot represent sufficient length"
+            }
+        })
+    }
+}
+
+impl Error for CreationError {}
+impl Error for AdditionError {}
+impl Error for SubtractionError {}
+impl Error for RecordError {}

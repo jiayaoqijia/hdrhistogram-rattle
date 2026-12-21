@@ -1,0 +1,90 @@
+-- Copyright 2026 The hdrhistogram-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What each loop keeps, and why it ends.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.hdrhistogram.crate.given {𝓁} as asked_for
+from Rattle.hdrhistogram.specs.Counts use drained, first_used, last_used, position, poured, saturated, sum
+from Rattle.hdrhistogram.specs.Answers use used_buckets
+from Rattle.hdrhistogram.specs.Scales use first, index
+from Rattle.hdrhistogram.specs.States use filled, recorded, scale, with_room
+from native.List use drop, get_or, length
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub counts-sum : asked_for.counts-sum-given
+counts-sum = record {
+  eights = λ now.
+      (now.i ≤ length now.counts.now) × (now.all + sum (drop now.i now.counts.now) ≡ sum now.counts.now);
+  eights-measure = λ now. length now.counts - now.i;
+  ones = λ now.
+      (now.i ≤ length now.counts.now)
+      × (saturated (now.all + sum (drop now.i now.counts.now)) ≡ saturated (sum now.counts.now));
+  ones-measure = λ now. length now.counts - now.i;
+}
+
+abbrev pub counts-position : asked_for.counts-position-given
+counts-position = record {
+  eights = λ now.
+      (0 < now.left) × (now.left ≤ sum (drop now.i now.counts.now)) × (now.i ≤ length now.counts.now)
+      × (position now.k now.counts.now ≡ now.i + position now.left (drop now.i now.counts.now));
+  eights-measure = λ now. length now.counts - now.i;
+  ones = λ now.
+      (0 < now.left) × (now.left ≤ sum (drop now.i now.counts.now)) × (now.i ≤ length now.counts.now)
+      × (position now.k now.counts.now ≡ now.i + position now.left (drop now.i now.counts.now));
+  ones-measure = λ now. length now.counts - now.i;
+}
+
+abbrev pub counts-first_used : asked_for.counts-first_used-given
+counts-first_used = record {
+  loop-i = λ now.
+      (now.i ≤ length now.counts.now) × ((j : ℕ) → j < now.i → get_or now.counts.now j 0 ≡ 0);
+  loop-i-measure = λ now. length now.counts - now.i;
+}
+
+abbrev pub counts-last_used : asked_for.counts-last_used-given
+counts-last_used = record {
+  loop-end = λ now. (now.end ≤ length now.counts.now) × ((j : ℕ) → now.end ≤ j → get_or now.counts.now j 0 ≡ 0);
+  loop-end-measure = λ now. now.end;
+}
+
+abbrev pub counts-pour : asked_for.counts-pour-given
+counts-pour = record {
+  loop-j = λ now.
+      (now.j ≤ length now.source.now) × (length now.counts.old ≡ length now.args.counts.old)
+      × (poured now.into now.from now.j (drop now.j now.source.now) now.counts.old
+        ≡ poured now.into now.from 0 now.source.now now.args.counts.old);
+  loop-j-measure = λ now. length now.source - now.j;
+}
+
+abbrev pub counts-drain : asked_for.counts-drain-given
+counts-drain = record {
+  loop-j = λ now.
+      (now.j ≤ length now.source.now) × (length now.counts.old ≡ length now.args.counts.old)
+      × (drained now.into now.from now.j (drop now.j now.source.now) now.counts.old
+        ≡ drained now.into now.from 0 now.source.now now.args.counts.old);
+  loop-j-measure = λ now. length now.source - now.j;
+}
+
+-- The histogram has the values that were filled in so far, and a bucket for each further one.
+abbrev pub impl-Histogram-record_n_correct : asked_for.impl-Histogram-record_n_correct-given
+impl-Histogram-record_n_correct = record {
+  loop-j = λ now.
+      let start = recorded (with_room now.args.self.old now.value) now.value now.count in
+      (1 ≤ now.j) × (now.self.old ≡ filled start now.value now.count now.interval (now.j - 1))
+      × (now.j ≤ max 1 now.steps);
+  loop-j-measure = λ now. now.steps - now.j;
+}
+
+abbrev pub iterators-impl-Iterator-for-Recorded-a-next : asked_for.iterators-impl-Iterator-for-Recorded-a-next-given
+iterators-impl-Iterator-for-Recorded-a-next = record {
+  loop-at = λ now.
+      let self = now.fields_of-self in
+      (now.at ≤ max self.at (length self.counts.now))
+      × (used_buckets self.layout self.total now.at self.before (drop now.at self.counts.now)
+        ≡ used_buckets self.layout self.total self.at self.before (drop self.at self.counts.now));
+  loop-at-measure = λ now. length now.fields_of-self.counts.now - now.at;
+}
